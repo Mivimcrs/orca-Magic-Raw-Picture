@@ -43,6 +43,12 @@ const detailId = atom<string | null>(null)
 const thumbs = atom<Record<string, string>>({})
 const notice = atom<{ tone: 'danger' | 'success' | 'neutral'; text: string } | null>(null)
 
+// 拉取到的模型（按接口 id 缓存）：{ ok, loading, error, models: ModelInfo[] }
+type FetchedModels = { ok: boolean; loading: boolean; error: string; models: Array<{ id: string; known: boolean; group?: string; note?: string }> }
+const fetchedModels = atom<Record<string, FetchedModels>>({})
+/** 渲染期去重：同一次渲染里不重复发起拉取（真正的并发互斥在 pullModels 里） */
+const pullInFlight = new Set<string>()
+
 // 创作
 const draftPrompt = atom('draftPrompt', '', { persist: 'plugin' })
 const draftImages = atom<string>('draftImages', '', { persist: 'plugin' })
@@ -143,7 +149,55 @@ async function loadSettings(): Promise<void> {
     if (!read(draftInterface) && r.interfaces.length) {
       set(draftInterface, r.defaultInterface || r.interfaces[0].id)
     }
+    // 初始拉取：默认接口的模型清单（有缓存不重拉）
+    const target = read(draftInterface) || r.defaultInterface
+    if (target && !read(fetchedModels)[target] && !pullInFlight.has(target)) {
+      pullInFlight.add(target)
+      void pullModels(target).finally(() => pullInFlight.delete(target))
+    }
   } catch { /* 设置加载失败不阻断首屏 */ }
+}
+
+/** 拉取某接口的全部模型（云端 /v1/models、本地 object_info），结果按接口缓存。 */
+async function pullModels(interfaceId: string): Promise<void> {
+  if (!interfaceId) return
+  const cur = read(fetchedModels)[interfaceId]
+  if (cur?.loading) return
+  update(fetchedModels, (m) => ({ ...m, [interfaceId]: { ok: false, loading: true, error: '', models: cur?.models ?? [] } }))
+  try {
+    const r = await plugin.request('models.pull', { interfaceId })
+    update(fetchedModels, (m) => ({
+      ...m,
+      [interfaceId]: { ok: r.ok, loading: false, error: r.error || '', models: r.models || [] },
+    }))
+  } catch (err: any) {
+    update(fetchedModels, (m) => ({
+      ...m,
+      [interfaceId]: { ok: false, loading: false, error: String(err?.message || err), models: cur?.models ?? [] },
+    }))
+  }
+}
+
+/** 某接口下拉用的模型选项：拉取到的在前（带组名），手填的兜底，去重。 */
+function modelOptionsFor(iface: InterfaceSummary | undefined, fetched: FetchedModels | undefined): Array<{ value: string; label: string }> {
+  if (!iface) return []
+  const out: Array<{ value: string; label: string }> = []
+  const seen = new Set<string>()
+  if (iface.defaultModel) {
+    out.push({ value: iface.defaultModel, label: `${iface.defaultModel}（默认）` })
+    seen.add(iface.defaultModel)
+  }
+  for (const m of fetched?.models ?? []) {
+    if (!m.id || seen.has(m.id)) continue
+    seen.add(m.id)
+    out.push({ value: m.id, label: m.group ? `${m.id} · ${m.group}` : m.id })
+  }
+  for (const id of iface.models || []) {
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ value: id, label: `${id}（手填）` })
+  }
+  return out
 }
 
 // ---- actions ----
@@ -337,19 +391,33 @@ function CreateView() {
   const ifaces = s?.interfaces ?? []
   const iface = ifaces.find((i) => i.id === read(draftInterface)) ?? ifaces[0]
   const isLocal = iface?.kind === 'local'
-  const modelOptions = [
-    ...(iface ? [{ value: '', label: iface.defaultModel || '（用默认模型）' }] : []),
-    ...(iface?.models || []).filter((m) => m !== iface?.defaultModel).map((m) => ({ value: m, label: m })),
-  ]
-  const modelSelect = modelOptions.length ? (
-    <Select
-      label="模型"
-      labelHidden
-      value={read(draftModel)}
-      options={modelOptions}
-      onChange={(v) => set(draftModel, v)}
-    />
-  ) : <Text size="xs" muted>该接口还没有模型清单</Text>
+  const fetched = read(fetchedModels)[iface?.id ?? '']
+  const opts = modelOptionsFor(iface, fetched)
+  // Select 不接受空值选项：用「默认模型」本身作为首选项表达「跟默认」
+  const modelOptions = opts.length
+    ? opts
+    : [{ value: iface?.defaultModel || '__none__', label: iface?.defaultModel || '（该接口还没有模型清单）' }]
+  const modelSelect = (
+    <Stack gap="xs">
+      <Select
+        label="模型"
+        labelHidden
+        value={read(draftModel) || iface?.defaultModel || ''}
+        options={modelOptions}
+        onChange={(v) => set(draftModel, v === (iface?.defaultModel || '') ? '' : v)}
+      />
+      <Row gap="sm" align="center">
+        <Button size="xs" variant="ghost" icon="refresh" disabled={fetched?.loading} onPress={() => iface && void pullModels(iface.id)}>
+          {fetched?.loading ? '拉取中…' : '拉取模型'}
+        </Button>
+        {fetched && !fetched.loading ? (
+          fetched.ok
+            ? <Text size="xs" muted>共 {fetched.models.length} 个模型</Text>
+            : <Text size="xs" muted>拉取失败：{fetched.error || '未知错误'}</Text>
+        ) : null}
+      </Row>
+    </Stack>
+  )
   return (
     <Stack gap="md">
       <Heading level={3}>创作</Heading>
@@ -380,7 +448,14 @@ function CreateView() {
             labelHidden
             value={read(draftInterface) || iface?.id || ''}
             options={ifaces.map((i) => ({ value: i.id, label: `${i.name}（${i.kindLabel}${i.isDefault ? ' · 默认' : ''}）` }))}
-            onChange={(v) => { set(draftInterface, v); set(draftModel, '') }}
+            onChange={(v) => {
+              set(draftInterface, v); set(draftModel, '')
+              // 换接口：没有缓存就自动拉取该接口的全部模型
+              if (!read(fetchedModels)[v] && !pullInFlight.has(v)) {
+                pullInFlight.add(v)
+                void pullModels(v).finally(() => pullInFlight.delete(v))
+              }
+            }}
           />
         </Field>
         {!isLocal ? (
@@ -499,6 +574,83 @@ function SettingsView() {
   )
 }
 
+/**
+ * 模型选择器：拉取某接口的全部模型，下拉选择一个作为默认模型。
+ * 接口还没保存时先自动保存（含行内密钥），再拉取。
+ * fetched 由调用方传入缓存；编辑器内用它自己的请求结果。
+ */
+function ModelPicker(props: {
+  interfaceId: string
+  canPull: boolean
+  defaultModel: string
+  manualModels: string[]
+  onPick: (id: string) => void
+}) {
+  const key = props.interfaceId || '__unsaved__'
+  const cached = read(fetchedModels)[key]
+  const loading = cached?.loading === true
+  const pull = async () => {
+    if (!props.canPull) {
+      set(notice, { tone: 'neutral', text: '先填 API 地址' })
+      return
+    }
+    // 编辑器里：接口/密钥可能还没保存 → 先保存再拉取
+    if (!props.interfaceId) {
+      try {
+        const saved = await plugin.request('settings.saveInterface', { iface: read(editForm) as any, apiKey: read(editKey).trim() || undefined })
+        // 取回真实 id（normalizeInterface 生成的）
+        const list = saved.settings?.interfaces as any[]
+        const id = list?.length ? list[list.length - 1].id : ''
+        set(editForm, { ...(read(editForm) as any), id } as any)
+        if (read(editKey).trim()) await plugin.request('key.save', { interfaceId: id, key: read(editKey).trim() })
+        await loadSettings()
+        update(fetchedModels, (m) => ({ ...m, [id]: { ok: false, loading: true, error: '', models: [] } }))
+        const r = await plugin.request('models.pull', { interfaceId: id })
+        update(fetchedModels, (m) => ({ ...m, [id]: { ok: r.ok, loading: false, error: r.error || '', models: (r.models as any) || [] } }))
+        set(editingId, id) // 从「新建」转入编辑已保存接口
+      } catch (err: any) {
+        set(notice, { tone: 'danger', text: String(err?.message || err) })
+      }
+      return
+    }
+    await pullModels(props.interfaceId)
+  }
+  const loadingNow = key === '__unsaved__'
+    ? read(fetchedModels)[read(editForm)?.id as string]?.loading === true
+    : loading
+  const cachedNow = key === '__unsaved__'
+    ? read(fetchedModels)[read(editForm)?.id as string]
+    : cached
+  const opts = modelOptionsFor(
+    { defaultModel: props.defaultModel, models: props.manualModels } as InterfaceSummary,
+    cachedNow,
+  )
+  const selectOpts = opts.length
+    ? opts
+    : [{ value: props.defaultModel || '__none__', label: props.defaultModel || '（先拉取或手填默认模型）' }]
+  return (
+    <Stack gap="xs">
+      <Select
+        label="默认模型"
+        value={props.defaultModel || ''}
+        placeholder={props.defaultModel ? undefined : '选择默认模型'}
+        options={selectOpts}
+        onChange={props.onPick}
+      />
+      <Row gap="sm" align="center">
+        <Button size="xs" variant="ghost" icon="refresh" disabled={loadingNow} onPress={() => void pull()}>
+          {loadingNow ? '拉取中…' : '拉取模型'}
+        </Button>
+        {cachedNow && !loadingNow ? (
+          cachedNow.ok
+            ? <Text size="xs" muted>共 {cachedNow.models.length} 个模型，选择后作为默认</Text>
+            : <Text size="xs" muted>拉取失败：{cachedNow.error || '未知错误'}</Text>
+        ) : null}
+      </Row>
+    </Stack>
+  )
+}
+
 function InterfaceEditor() {
   const form = read(editForm) ?? emptyIfaceForm()
   const isNew = read(editingId) === 'new'
@@ -546,13 +698,33 @@ function InterfaceEditor() {
       {kind === 'cloud' ? (
         <Stack gap="sm">
           <Input label="API 地址" value={form.baseUrl} placeholder="https://api.example.com/v1" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
-          <Input label="默认模型" value={form.defaultModel} placeholder="如 gpt-image-2.6-sunburst" onChange={(v) => set(editForm, { ...form, defaultModel: v })} />
           <Input label="密钥" type="password" value={read(editKey)} placeholder="sk-…（保存后加密存储，只显示末 4 位）" onChange={(v) => set(editKey, v)} />
+          <ModelPicker
+            interfaceId={form.id}
+            canPull={Boolean(form.baseUrl.trim())}
+            defaultModel={form.defaultModel}
+            manualModels={[]}
+            onPick={(id) => set(editForm, { ...form, defaultModel: id })}
+          />
+          <Text size="xs" muted>填好地址（和密钥）后点「拉取模型」自动获取全部模型；不拉取也可以手填默认模型。</Text>
         </Stack>
       ) : (
         <Stack gap="sm">
           <Input label="ComfyUI 地址" value={form.baseUrl} placeholder="http://127.0.0.1:8188" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
           <Text size="xs" muted>本地接口不需要密钥；工作流模板默认用插件自带模板，可在下方填自定义 API 模板路径覆盖。</Text>
+          <ModelPicker
+            interfaceId={form.id}
+            canPull={Boolean(form.baseUrl.trim())}
+            defaultModel={form.defaultModel}
+            manualModels={[]}
+            onPick={(id) => set(editForm, { ...form, defaultModel: id })}
+          />
+          <Input
+            label="覆盖默认模型（可选）"
+            defaultValue={form.defaultModel || ''}
+            placeholder="留空用模板自带模型名"
+            onChange={(v) => set(editForm, { ...form, defaultModel: v })}
+          />
           <Input
             label="文生图模板路径"
             defaultValue={comfy.workflows?.t2i || ''}
