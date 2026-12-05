@@ -13,7 +13,7 @@ import {
   locatorPath, readLocator, INTERFACE_KINDS,
   KIND_LABEL,
 } from './shared/配置.js'
-import { resolveApiKey, saveKey, clearStoredKey, keyMask, hasStoredKey, envKeyFor, readSettings, writeSettings, upsertInterface, removeInterface, setDefaultInterface, resolveInterface, describeInterfaces } from './store.js'
+import { resolveApiKey, saveKey, clearStoredKey, keyMask, hasStoredKey, envKeyFor, readSettings, writeSettings, upsertInterface, removeInterface, setDefaultInterface, resolveInterface, describeInterfaces, pureJson } from './store.js'
 import { generateWithInterface, describeRoute } from './shared/统一生成.js'
 import { failureReport, fetchModels, validateSize, mimeForName, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
 import { describeModels as sharedDescribeModels } from './shared/模型.js'
@@ -270,8 +270,16 @@ function pruneJobs(): void {
 }
 
 export default function activate(orca: AnyOrca) {
+  /**
+   * 面板请求统一包装：应答必须是纯 JSON（undefined 字段会让 Orca 拒绝：
+   * "answered with a non-JSON value"），这里统一剥掉 undefined 再回。
+   */
+  const handle = (name: string, fn: (input: any, ctx?: any) => unknown) => {
+    orca.panels.handle(name, async (input: any, ctx: any) => pureJson(await fn(input, ctx)))
+  }
+
   // ---- 资产 ----
-  orca.panels.handle('assets.list', async (input: any) => {
+  handle('assets.list', async (input: any) => {
     const root = libRoot()
     const { assets: all, warnings: scanWarnings } = scanAssets(root)
     const filtered = filterAssets(all, {
@@ -295,7 +303,7 @@ export default function activate(orca: AnyOrca) {
     }
   })
 
-  orca.panels.handle('assets.thumbnail', async (input: any) => {
+  handle('assets.thumbnail', async (input: any) => {
     const rec = findAsset(libRoot(), String(input?.id || ''))
     if (!rec) throw new Error(`资产不存在：${input?.id}`)
     const read = readAssetBytes(libRoot(), rec)
@@ -307,7 +315,7 @@ export default function activate(orca: AnyOrca) {
     return { dataUrl: `data:image/${rec.format === 'png' ? 'png' : 'jpeg'};base64,${read.bytes.toString('base64')}` }
   })
 
-  orca.panels.handle('assets.annotate', async (input: any) => {
+  handle('assets.annotate', async (input: any) => {
     const rec = annotateAsset(libRoot(), String(input?.id || ''), {
       tags: Array.isArray(input?.tags) ? input.tags : [],
       note: typeof input?.note === 'string' ? input.note : '',
@@ -316,14 +324,14 @@ export default function activate(orca: AnyOrca) {
     return { ok: true as const }
   })
 
-  orca.panels.handle('assets.delete', async (input: any) => {
+  handle('assets.delete', async (input: any) => {
     deleteAsset(libRoot(), String(input?.id || ''))
     orca.panels.post('assets.changed', { id: String(input?.id || '') })
     return { ok: true as const }
   })
 
   // ---- 设置：接口（富配置视图，对齐原 service configView）----
-  orca.panels.handle('settings.get', async () => {
+  handle('settings.get', async () => {
     const settings = await readSettings(orca)
     const list = describeInterfaces(settings)
     const library = resolveLibraryRoot()
@@ -350,7 +358,7 @@ export default function activate(orca: AnyOrca) {
         },
       })
     }
-    return {
+    return pureJson({
       interfaces,
       defaultInterface: settings.defaultInterface,
       defaultSize: settings.defaultSize,
@@ -371,10 +379,10 @@ export default function activate(orca: AnyOrca) {
         pendingMove: sharedPendingMove(library.root),
       },
       libraryRoot: library.root,
-    }
+    })
   })
 
-  orca.panels.handle('settings.saveInterface', async (input: any) => {
+  handle('settings.saveInterface', async (input: any) => {
     const saved = await upsertInterface(orca, input?.iface || {})
     // 行内密钥（对齐原 POST /interfaces：可同时带 apiKey）
     if (typeof input?.apiKey === 'string' && input.apiKey.trim()) {
@@ -384,19 +392,19 @@ export default function activate(orca: AnyOrca) {
     return { settings: saved }
   })
 
-  orca.panels.handle('settings.removeInterface', async (input: any) => {
+  handle('settings.removeInterface', async (input: any) => {
     const saved = await removeInterface(orca, String(input?.id || ''))
     orca.panels.post('settings.changed', {})
     return { settings: saved }
   })
 
-  orca.panels.handle('settings.setDefault', async (input: any) => {
+  handle('settings.setDefault', async (input: any) => {
     const saved = await setDefaultInterface(orca, String(input?.id || ''))
     orca.panels.post('settings.changed', {})
     return { settings: saved }
   })
 
-  orca.panels.handle('settings.saveDefaults', async (input: any) => {
+  handle('settings.saveDefaults', async (input: any) => {
     const patch: Record<string, unknown> = {}
     for (const k of ['defaultSize', 'defaultCount', 'timeoutMs']) {
       if (input?.[k] !== undefined) patch[k] = input[k]
@@ -407,7 +415,7 @@ export default function activate(orca: AnyOrca) {
   })
 
   // ---- 密钥 ----
-  orca.panels.handle('key.save', async (input: any) => {
+  handle('key.save', async (input: any) => {
     const id = String(input?.interfaceId || '')
     if (!id) throw new Error('缺少接口 id')
     const plain = String(input?.key || '')
@@ -416,13 +424,13 @@ export default function activate(orca: AnyOrca) {
     return { mask: await keyMask(orca, id) }
   })
 
-  orca.panels.handle('key.clear', async (input: any) => {
+  handle('key.clear', async (input: any) => {
     await clearStoredKey(orca, String(input?.interfaceId || ''))
     return { ok: true as const }
   })
 
   // ---- 模型（分组视图，对齐原 GET /models）----
-  orca.panels.handle('models.pull', async (input: any) => {
+  handle('models.pull', async (input: any) => {
     const { settings, iface, resolved } = await prepare(orca, { interfaceId: String(input?.interfaceId || '') })
     const manual: string[] = Array.isArray(iface.models) ? iface.models : []
     if (iface.kind === 'local') {
@@ -494,7 +502,7 @@ export default function activate(orca: AnyOrca) {
     }
   })
 
-  orca.panels.handle('comfy.probe', async (input: any) => {
+  handle('comfy.probe', async (input: any) => {
     const id = String(input?.interfaceId || '')
     const settings = await readSettings(orca)
     const iface = (settings.interfaces || []).find((it: any) => it.id === id)
@@ -504,12 +512,12 @@ export default function activate(orca: AnyOrca) {
   })
 
   // ---- 资产库位置 ----
-  orca.panels.handle('library.validate', async (input: any) => {
+  handle('library.validate', async (input: any) => {
     const result = validateLibraryRoot(String(input?.root || ''))
     return result
   })
 
-  orca.panels.handle('library.move', async (input: any) => {
+  handle('library.move', async (input: any) => {
     const target = String(input?.root || '')
     const verdict = validateLibraryRoot(target)
     if (!verdict.ok) throw new Error(verdict.error)
@@ -520,7 +528,7 @@ export default function activate(orca: AnyOrca) {
     return result
   })
 
-  orca.panels.handle('library.switchOnly', async (input: any) => {
+  handle('library.switchOnly', async (input: any) => {
     const target = String(input?.root || '')
     const verdict = validateLibraryRoot(target)
     if (!verdict.ok) throw new Error(verdict.error)
@@ -529,14 +537,14 @@ export default function activate(orca: AnyOrca) {
     return { root: target }
   })
 
-  orca.panels.handle('library.reset', async () => {
+  handle('library.reset', async () => {
     clearLocator()
     orca.panels.post('settings.changed', {})
     return { root: libRoot() }
   })
 
   // ---- 生成（面板「创作」）----
-  orca.panels.handle('generate.start', async (input: any, _ctx?: unknown) => {
+  handle('generate.start', async (input: any, _ctx?: unknown) => {
     const crypto = await import('node:crypto')
     const job = {
       id: crypto.randomBytes(6).toString('hex'),
@@ -576,13 +584,13 @@ export default function activate(orca: AnyOrca) {
   })
 
   // 任务补拉：面板错过事件时轮询（对齐原 GET /generate/:id）
-  orca.panels.handle('generate.get', async (input: any) => {
+  handle('generate.get', async (input: any) => {
     const job = jobs.get(String(input?.id || ''))
     if (!job) throw new Error('任务不存在或已过期')
     return job
   })
 
-  orca.panels.handle('assets.exportFile', async (input: any) => {
+  handle('assets.exportFile', async (input: any) => {
     // 导出由面板经 files.saveAs 完成（需要用户手势）；这里只回字节
     const rec = findAsset(libRoot(), String(input?.id || ''))
     if (!rec) throw new Error(`资产不存在：${input?.id}`)

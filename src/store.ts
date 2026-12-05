@@ -22,7 +22,7 @@ export async function readSettings(orca: AnyOrca): Promise<any> {
 }
 
 /** 写设置（整体替换 patch 字段）；剥掉 undefined，Orca storage 只收 JSON。 */
-function pureJson(value: unknown): unknown {
+export function pureJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(pureJson)
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {}
@@ -38,7 +38,8 @@ export async function writeSettings(orca: AnyOrca, patch: Record<string, unknown
   const current = await readSettings(orca)
   const next = normalizeSettings({ ...current, ...patch })
   await orca.storage.set(SETTINGS_KEY, pureJson(next) as never)
-  return next
+  // 返回值也要是纯 JSON（undefined 会面板应答拒绝：non-JSON value）
+  return pureJson(next)
 }
 
 export async function upsertInterface(orca: AnyOrca, input: Record<string, unknown>): Promise<any> {
