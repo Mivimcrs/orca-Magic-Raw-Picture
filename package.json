@@ -1,0 +1,14 @@
+{
+  "name": "orca-magic-raw-picture",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Magic Raw Picture Orca plugin",
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^26",
+    "typescript": "^5"
+  }
+}

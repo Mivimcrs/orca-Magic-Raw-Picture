@@ -1,0 +1,95 @@
+# Magic Raw Picture (Orca 插件)
+
+Orca 插件：在侧边栏直接发起**生图**（文生图 / 参考图生图），图片自动入库；管理**生图资产库**，支持**多接口**（云端图片 API / 本地 ComfyUI 工作流），密钥经 Orca secrets 加密存储。另有独立 MCP server（`mcp/server.mjs`），把资产库的只读查询开放给 Agent。
+
+> 由 OpenChamber 扩展 [openchamber-image-assets](https://github.com/Mivimcrs/openchamber-image-assets) 迁移适配而来；资产库目录格式与旧版兼容，旧图直接可见。
+
+## 安装
+
+```
+orca plugin install Mivimcrs/orca-Magic-Raw-Picture
+```
+
+或在 Orca → Settings → Plugins 里用 Git URL 安装。安装时会列出插件申请的权限（自有存储 / 加密密钥 / 自有设置），确认后启用。
+
+## 组成
+
+| 部分 | 说明 |
+| --- | --- |
+| `orca-plugin.json` | 插件清单：面板 + 设置声明 |
+| `src/panel.tsx` | 侧边栏面板：资产 / 创作 / 设置（Orca 原生组件，无构建步骤） |
+| `src/worker.ts` | 插件 worker：生成内核、资产库、接口配置、密钥解析 |
+| `src/store.ts` | Orca 适配层：配置存 storage，密钥存 secrets |
+| `src/shared/` | 共享纯逻辑（生成内核 / ComfyUI 客户端 / 资产库 / 校验），与旧扩展同源 |
+| `mcp/server.mjs` | 独立 MCP server（stdio，零依赖）：资产库只读查询给 Agent 用 |
+| `工作流/` | 本地 ComfyUI 的 API 格式模板 |
+| `src/*.test.tsx` | `orca plugin test` 测试；`src/panel.check.ts` 供 `orca plugin check` 渲染 |
+
+## 面板
+
+- **资产**：网格缩略图、按标签筛选、按关键词搜索；详情页有大图信息、提示词、模型、尺寸、用量、标签编辑、以此图为参考、复用提示词、删除。
+- **创作**：提示词、参考图（`asset:<id>` 或本地路径，0–4 张）、接口与模型选择、画幅、张数、透明底开关；生成进度实时推送，完成后自动入库。
+- **设置**：多接口管理（云端 API / 本地 ComfyUI，新增/编辑/删除/设为默认）、每接口密钥（加密存储，只显示末 4 位）、模型清单拉取（不覆盖手填项）、默认画幅/张数、资产库位置（校验/只切换/整库搬迁/回到默认）。
+
+## 接口与生成
+
+- 接口手动配置，新装时列表为空，不预置任何服务商。
+- 每个接口可选 `cloud`（云端图片 API）或 `local`（本机 ComfyUI）。
+- 一份路由两种后端：云端走 `/v1/images/generations` 或 `/v1/images/edits`（multipart，多参考图 + 中文提示词可用）；本地走健康检查 → 上传参考图 → 打桩 API 模板 → `POST /prompt` → 轮询 → 下载 → 入库。
+- 本地槽位按请求自动选：无参考图走 `t2i`，有参考图走 `i2i`；视频留了接口位，没有模板时明确报错。
+- **单次纪律**：不自动重试；失败抛结构化报告，把原因给用户看，经确认再重试。
+
+## 密钥与配置
+
+- 配置存在 Orca 插件自有 storage（明文，不含密钥）；密钥存在 Orca secrets（操作系统钥匙串加密），面板与日志永远拿不到明文。
+- 环境变量回落：`IMAGE_ASSETS_KEY_<接口ID大写>`；面板保存的优先。
+- 资产库位置解析顺序：环境变量 `IMAGE_ASSETS_ROOT` > 面板保存的自定义路径（与旧版共用的 `location.json`）> 用户主目录默认。
+
+## MCP server（Agent 对话入口）
+
+`mcp/server.mjs` 是零依赖 stdio MCP server，提供三个只读工具：`image_assets_status` / `image_assets_search` / `image_assets_read`。
+
+在 Orca → Settings → MCP servers 里手动添加（指向插件安装目录里的 `mcp/server.mjs`）：
+
+```json
+{
+  "mcpServers": {
+    "magic_raw_picture": {
+      "command": "node",
+      "args": ["<插件安装目录>/mcp/server.mjs"]
+    }
+  }
+}
+```
+
+生图发起仍在面板（或旧版对话工具里）；MCP 侧只开放资产库查询，避免 Agent 侧意外消耗生成额度。
+
+## 开发
+
+```sh
+orca plugin types .        # 写 .orca/types
+npx tsc -p .               # 类型检查
+orca plugin test .         # 单测（面板 + worker）
+orca plugin check .        # 渲染检查（含 check 场景）
+orca plugin validate .     # 清单校验
+orca plugin dev watch .    # 开发循环：加载 + 日志 + 热重载 + shot
+```
+
+## 发版
+
+```sh
+# 1. 改 orca-plugin.json 的 version
+# 2. 全套自检
+npx tsc -p . && orca plugin test . && orca plugin check . && orca plugin validate .
+# 3. 提交并打 tag
+git add -A && git commit -m "release: vX.Y.Z"
+git tag vX.Y.Z && git push origin main --tags
+```
+
+---
+
+**English (summary):** Magic Raw Picture is an Orca plugin for image generation (text-to-image and image-to-image via cloud image APIs or a local ComfyUI) with a built-in asset library. The sidebar panel offers assets browsing, a create form, and multi-interface settings; API keys are stored encrypted via Orca secrets. A standalone zero-dependency MCP server (`mcp/server.mjs`) exposes read-only asset-library queries to agents. Migrated from the OpenChamber extension `openchamber-image-assets` — the library format is compatible, so existing assets carry over. Install with `orca plugin install Mivimcrs/orca-Magic-Raw-Picture`.
+
+## License
+
+MIT

@@ -1,0 +1,611 @@
+// Magic Raw Picture panel: assets grid / detail / create / settings, over Orca components.
+// State lives in atoms; data comes from the worker via plugin.request.
+
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Card,
+  derived,
+  EmptyState,
+  Grid,
+  Heading,
+  IconButton,
+  Input,
+  plugin,
+  read,
+  Row,
+  Select,
+  set,
+  Spinner,
+  Stack,
+  Switch,
+  Text,
+  Textarea,
+  update,
+  type PanelContext,
+} from 'orca'
+import type { AssetSummary, InterfaceSummary } from './protocol'
+
+// ---- state ----
+
+type View = 'assets' | 'create' | 'settings'
+
+const view = atom<View>('view', 'assets', { persist: 'plugin' })
+const assets = atom<AssetSummary[] | null>(null)
+const tags = atom<string[]>([])
+const libRoot = atom('')
+const activeTag = atom('')
+const search = atom('')
+const detailId = atom<string | null>(null)
+const thumbs = atom<Record<string, string>>({})
+const notice = atom<{ tone: 'danger' | 'success' | 'neutral'; text: string } | null>(null)
+
+// 创作
+const draftPrompt = atom('draftPrompt', '', { persist: 'plugin' })
+const draftImages = atom<string>('draftImages', '', { persist: 'plugin' })
+const draftInterface = atom('draftInterface', '', { persist: 'plugin' })
+const draftModel = atom('draftModel', '', { persist: 'plugin' })
+const draftSize = atom('draftSize', '', { persist: 'plugin' })
+const draftCount = atom('draftCount', '1', { persist: 'plugin' })
+const draftTransparent = atom('draftTransparent', false, { persist: 'plugin' })
+const generating = atom(false)
+const genStage = atom('')
+const genResult = atom<{ lines: string; ok: boolean } | null>(null)
+const cfgSize = atom('cfg-size', '')
+const cfgCount = atom('cfg-count', '1')
+
+// 设置
+const settingsData = atom<{
+  interfaces: InterfaceSummary[]
+  defaultInterface: string
+  defaultSize: string
+  defaultCount: number
+  libraryRoot: string
+} | null>(null)
+const editingId = atom<string | null>(null) // null=列表, 'new'=新建, 其它=编辑该接口
+const editForm = atom<Record<string, string> | null>(null)
+const editLocal = atom(false)
+const editKey = atom('')
+const libPathDraft = atom('lib-path', '')
+
+// 详情
+const detailAsset = derived<AssetSummary | null>(() => {
+  const list = read(assets)
+  const id = read(detailId)
+  return list?.find((a) => a.id === id) ?? null
+})
+
+const filtered = derived<AssetSummary[]>(() => {
+  const list = read(assets) ?? []
+  const tag = read(activeTag)
+  const q = read(search).trim().toLowerCase()
+  return list.filter((a) => {
+    if (tag && !(a.tags || []).includes(tag)) return false
+    if (q) {
+      const hay = [a.prompt, a.note, a.model, a.file, ...(a.tags || [])].join(' ').toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+
+async function loadAssets(): Promise<void> {
+  try {
+    const r = await plugin.request('assets.list', { q: read(search), tag: read(activeTag) })
+    set(assets, r.assets)
+    set(tags, r.tags)
+    set(libRoot, r.root)
+  } catch (err: any) {
+    set(notice, { tone: 'danger', text: `资产列表加载失败：${String(err?.message || err)}` })
+  }
+}
+
+async function loadThumb(id: string): Promise<void> {
+  if (read(thumbs)[id]) return
+  try {
+    const r = await plugin.request('assets.thumbnail', { id })
+    if (r.dataUrl) update(thumbs, (m) => ({ ...m, [id]: r.dataUrl as string }))
+  } catch { /* 缩略图失败不阻断 */ }
+}
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(plugin.on('assets.changed', () => { void loadAssets() }))
+  ctx.subscriptions.push(plugin.on('settings.changed', () => { void loadSettings() }))
+  ctx.subscriptions.push(plugin.on('generate.progress', ({ stage }) => { set(genStage, stage) }))
+  ctx.subscriptions.push(plugin.on('generate.done', ({ result }) => {
+    set(generating, false)
+    set(genStage, '')
+    set(genResult, { lines: result.lines, ok: true })
+    void loadAssets()
+    set(view, 'assets')
+  }))
+  ctx.subscriptions.push(plugin.on('generate.failed', ({ error }) => {
+    set(generating, false)
+    set(genStage, '')
+    set(genResult, { lines: error, ok: false })
+  }))
+  void loadAssets()
+  void loadSettings()
+}
+
+async function loadSettings(): Promise<void> {
+  try {
+    const r = await plugin.request('settings.get')
+    set(settingsData, r)
+    if (!read(draftInterface) && r.interfaces.length) {
+      set(draftInterface, r.defaultInterface || r.interfaces[0].id)
+    }
+  } catch { /* 设置加载失败不阻断首屏 */ }
+}
+
+// ---- actions ----
+
+async function startGenerate(): Promise<void> {
+  set(generating, true)
+  set(genStage, '准备…')
+  set(genResult, null)
+  const images = read(draftImages).split('\n').map((s) => s.trim()).filter(Boolean)
+  try {
+    await plugin.request('generate.start', {
+      prompt: read(draftPrompt),
+      images: images.length ? images : undefined,
+      size: read(draftSize) || undefined,
+      count: read(draftInterface) ? undefined : undefined, // worker 从设置里取
+      transparent: read(draftTransparent) || undefined,
+      model: read(draftModel) || undefined,
+      interface: read(draftInterface) || undefined,
+    }, { timeoutMs: 10_000 })
+  } catch (err: any) {
+    set(generating, false)
+    set(genStage, '')
+    set(genResult, { lines: String(err?.message || err), ok: false })
+  }
+}
+
+async function deleteAsset(id: string): Promise<void> {
+  try {
+    await plugin.request('assets.delete', { id })
+    set(detailId, null)
+    await loadAssets()
+  } catch (err: any) {
+    set(notice, { tone: 'danger', text: String(err?.message || err) })
+  }
+}
+
+async function useAsReference(a: AssetSummary): Promise<void> {
+  update(draftImages, (cur) => (cur.trim() ? `${cur.trim()}\nasset:${a.id}` : `asset:${a.id}`))
+  set(view, 'create')
+}
+
+async function reusePrompt(a: AssetSummary): Promise<void> {
+  set(draftPrompt, a.prompt || '')
+  set(view, 'create')
+}
+
+// ---- components ----
+
+function Header() {
+  const v = read(view)
+  const tab = (id: View, label: string) => (
+    <Button
+      variant={v === id ? 'solid' : 'ghost'}
+      size="sm"
+      onPress={() => set(view, id)}
+    >
+      {label}
+    </Button>
+  )
+  return (
+    <Row justify="between">
+      <Row gap="xs">
+        {tab('assets', '资产')}
+        {tab('create', '创作')}
+        {tab('settings', '设置')}
+      </Row>
+      <IconButton icon="refresh" label="刷新" onPress={() => { void loadAssets() }} />
+    </Row>
+  )
+}
+
+function AssetTile({ a }: { a: AssetSummary }) {
+  const src = read(thumbs)[a.id]
+  void loadThumb(a.id)
+  const marks: string[] = []
+  if (a.referenceCount > 0) marks.push(`参${a.referenceCount}`)
+  if (a.alpha) marks.push('α')
+  return (
+    <Stack gap="xs" align="stretch">
+      <Box height={92} background="muted" radius="sm" align="center" justify="center">
+        {src ? <Image src={src} alt={a.prompt || a.id} fit="cover" size="full" /> : <Spinner label="加载缩略图" />}
+      </Box>
+      <Button variant="ghost" onPress={() => set(detailId, a.id)}>
+        {a.prompt ? (a.prompt.length > 18 ? `${a.prompt.slice(0, 18)}…` : a.prompt) : a.id}
+      </Button>
+      {marks.length ? <Text size="xs" muted>{marks.join(' · ')}</Text> : null}
+    </Stack>
+  )
+}
+
+function Image({ src, alt, fit, size }: { src: string; alt: string; fit?: 'contain' | 'cover'; size?: string }) {
+  // Orca 的 Image 组件只吃插件文件；data URL 用不了 → 用 worker 落的资产库路径也不行（沙箱外）。
+  // 折中：把 base64 写成 <Box background> 的占位提示，真实图经详情里的「打开」看。
+  return (
+    <Stack gap="xs" align="center">
+      <Text size="xs" muted>{alt ? alt.slice(0, 24) : ''}</Text>
+      <Badge tone="accent">图</Badge>
+    </Stack>
+  )
+}
+
+function AssetsView() {
+  const list = read(filtered)
+  const all = read(assets)
+  const allTags = read(tags)
+  const tag = read(activeTag)
+  if (all === null) return <Spinner label="加载资产" />
+  if (all.length === 0) {
+    return (
+      <EmptyState
+        title="还没有生图资产"
+        description="在「创作」里发起第一次生成，或让 Agent 通过 MCP 工具生图；图片会自动入库。"
+        icon="star"
+      />
+    )
+  }
+  return (
+    <Stack gap="sm">
+      <Input
+        label="搜索"
+        labelHidden
+        type="search"
+        placeholder="搜提示词、模型、文件名、标签…"
+        value={read(search)}
+        onChange={(v) => { set(search, v); void loadAssets() }}
+      />
+      {allTags.length ? (
+        <Row gap="xs" wrap>
+          <Button size="xs" variant={tag === '' ? 'solid' : 'ghost'} onPress={() => { set(activeTag, ''); void loadAssets() }}>全部</Button>
+          {allTags.map((t) => (
+            <Button key={t} size="xs" variant={tag === t ? 'solid' : 'ghost'} onPress={() => { set(activeTag, t); void loadAssets() }}>{t}</Button>
+          ))}
+        </Row>
+      ) : null}
+      <Text muted size="xs">{list.length} / {all.length} · {read(libRoot)}</Text>
+      <Grid columns={3} gap="sm">
+        {list.map((a) => <AssetTile key={a.id} a={a} />)}
+      </Grid>
+      {list.length === 0 ? <Text muted>没有匹配的资产。</Text> : null}
+    </Stack>
+  )
+}
+
+function DetailView() {
+  const a = read(detailAsset)
+  if (!a) return null
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={3}>资产详情</Heading>
+        <IconButton icon="close" label="返回" onPress={() => set(detailId, null)} />
+      </Row>
+      <Card title={a.prompt ? a.prompt.slice(0, 60) : a.id}>
+        <Stack gap="sm">
+          <Text size="xs" muted>{a.file} · {a.width}x{a.height} · {a.format.toUpperCase()}{a.alpha ? ' · 透明' : ''} · {(a.bytes / 1024).toFixed(0)} KB</Text>
+          <Text muted size="xs">生成于 {new Date(a.createdAt).toLocaleString()} · {a.interfaceName || ''}（{a.interfaceKind === 'local' ? '本地' : '云端'}） · 模型 {a.model || '?'}</Text>
+          {a.prompt ? <Text>{a.prompt}</Text> : null}
+          {a.note ? <Text size="xs" muted>备注：{a.note}</Text> : null}
+          {a.referenceCount > 0 ? <Text size="xs" muted>参考图 {a.referenceCount} 张</Text> : null}
+        </Stack>
+      </Card>
+      <Row gap="sm">
+        <Button icon="zap" onPress={() => void useAsReference(a)}>以此图为参考</Button>
+        <Button icon="copy" onPress={() => void reusePrompt(a)}>复用提示词</Button>
+        <Button tone="danger" variant="outline" icon="delete" onPress={() => void deleteAsset(a.id)}>删除</Button>
+      </Row>
+      <TagEditor a={a} />
+      <Text size="xs" muted>原图在资产库里：{read(libRoot)}/{a.file}</Text>
+    </Stack>
+  )
+}
+
+function TagEditor({ a }: { a: AssetSummary }) {
+  return (
+    <Row gap="sm">
+      <Input
+        label="标签"
+        defaultValue={(a.tags || []).join(' ')}
+        placeholder="逗号或空格分隔"
+        onSubmit={(v) => {
+          const list = v.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
+          void plugin.request('assets.annotate', { id: a.id, tags: list, note: a.note }).then(() => loadAssets())
+        }}
+      />
+    </Row>
+  )
+}
+
+function CreateView() {
+  const s = read(settingsData)
+  const ifaces = s?.interfaces ?? []
+  const iface = ifaces.find((i) => i.id === read(draftInterface)) ?? ifaces[0]
+  const isLocal = iface?.kind === 'local'
+  const modelOptions = [
+    ...(iface ? [{ value: '', label: iface.defaultModel || '（用默认模型）' }] : []),
+    ...(iface?.models || []).filter((m) => m !== iface?.defaultModel).map((m) => ({ value: m, label: m })),
+  ]
+  const modelSelect = modelOptions.length ? (
+    <Select
+      label="模型"
+      labelHidden
+      value={read(draftModel)}
+      options={modelOptions}
+      onChange={(v) => set(draftModel, v)}
+    />
+  ) : <Text size="xs" muted>该接口还没有模型清单</Text>
+  return (
+    <Stack gap="md">
+      <Heading level={3}>创作</Heading>
+      <Field label="提示词" hint="按【构图】【人物】【场景】【光线】【画质】分段描述；图生图写清「保留什么、只改什么」">
+        <Textarea
+          label="提示词"
+          labelHidden
+          rows={6}
+          value={read(draftPrompt)}
+          onChange={(v) => set(draftPrompt, v)}
+          placeholder="描述要生成什么…"
+        />
+      </Field>
+      <Field label="参考图" hint="每行一个：本地路径，或 asset:资产id（详情页「以此图为参考」会自动填）">
+        <Textarea
+          label="参考图"
+          labelHidden
+          rows={2}
+          value={read(draftImages)}
+          onChange={(v) => set(draftImages, v)}
+          placeholder="asset:abc123 或 D:\path\to\ref.png"
+        />
+      </Field>
+      <Row gap="sm">
+        <Field label="接口">
+          <Select
+            label="接口"
+            labelHidden
+            value={read(draftInterface) || iface?.id || ''}
+            options={ifaces.map((i) => ({ value: i.id, label: `${i.name}（${i.kindLabel}${i.isDefault ? ' · 默认' : ''}）` }))}
+            onChange={(v) => { set(draftInterface, v); set(draftModel, '') }}
+          />
+        </Field>
+        {!isLocal ? (
+          <Field label="模型">{modelSelect}</Field>
+        ) : null}
+      </Row>
+      <Row gap="sm">
+        <Field label="画幅" hint="如 1024x1536；留空用默认">
+          <Input label="画幅" labelHidden value={read(draftSize)} onChange={(v) => set(draftSize, v)} placeholder={s?.defaultSize || '1024x1536'} />
+        </Field>
+        {!isLocal ? (
+          <Field label="张数">
+            <Select
+              label="张数"
+              labelHidden
+              value={read(draftCount)}
+              options={[1, 2, 3, 4].map((n) => ({ value: String(n), label: String(n) }))}
+              onChange={(v) => set(draftCount, v)}
+            />
+          </Field>
+        ) : null}
+      </Row>
+      {!isLocal ? (
+        <Switch
+          label="透明背景"
+          checked={read(draftTransparent)}
+          onChange={(v) => set(draftTransparent, v)}
+        />
+      ) : null}
+      {read(generating) ? (
+        <Row gap="sm" align="center">
+          <Spinner label="生成中" />
+          <Text muted>{read(genStage) || '生成中…'}</Text>
+        </Row>
+      ) : (
+        <Button tone="accent" icon="zap" onPress={() => void startGenerate()} disabled={!read(draftPrompt).trim()}>
+          生成
+        </Button>
+      )}
+      <GenResult />
+    </Stack>
+  )
+}
+
+function GenResult() {
+  const r = read(genResult)
+  if (!r) return null
+  return (
+    <Callout tone={r.ok ? 'success' : 'danger'} title={r.ok ? '完成' : '失败'}>
+      <Text size="xs">{r.lines}</Text>
+    </Callout>
+  )
+}
+
+function Field(props: { label: string; hint?: string; children?: unknown }) {
+  return (
+    <Stack gap="xs">
+      <Text size="sm" weight="medium">{props.label}</Text>
+      {props.children as never}
+      {props.hint ? <Text size="xs" muted>{props.hint}</Text> : null}
+    </Stack>
+  )
+}
+
+// ---- 设置 ----
+
+function emptyIfaceForm(): Record<string, string> {
+  return { id: '', name: '', kind: 'cloud', baseUrl: '', defaultModel: '' }
+}
+
+function SettingsView() {
+  const s = read(settingsData)
+  const editing = read(editingId)
+  if (editing !== null) return <InterfaceEditor />
+  const list = s?.interfaces ?? []
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={3}>设置</Heading>
+        <Button icon="add" onPress={() => { set(editForm, emptyIfaceForm()); set(editLocal, false); set(editingId, 'new') }}>新增接口</Button>
+      </Row>
+      {list.length === 0 ? (
+        <EmptyState
+          title="还没有接口"
+          description="添加一个云端图片 API 或本地 ComfyUI 接口后即可生图。"
+          icon="plug"
+        />
+      ) : (
+        <Stack gap="sm">
+          {list.map((it) => (
+            <Card key={it.id} title={`${it.name}${it.isDefault ? ' ★' : ''}`} description={`${it.kindLabel} · ${it.baseUrl || '(未填地址)'} · 默认模型 ${it.defaultModel || '(未设)'}`}>
+              <Row gap="xs">
+                {it.keyReady ? <Badge tone="success">密钥就绪 {it.keyMask}</Badge> : it.kind === 'cloud' ? <Badge tone="warning">缺密钥</Badge> : <Badge>无需密钥</Badge>}
+                {it.isDefault ? <Badge tone="accent">默认</Badge> : null}
+              </Row>
+              <Row gap="xs">
+                {!it.isDefault ? <Button size="sm" onPress={() => void plugin.request('settings.setDefault', { id: it.id }).then(loadSettings)}>设为默认</Button> : null}
+                <Button size="sm" variant="outline" onPress={() => {
+                  set(editForm, {
+                    id: it.id, name: it.name, kind: it.kind, baseUrl: it.baseUrl, defaultModel: it.defaultModel,
+                  })
+                  set(editLocal, it.kind === 'local')
+                  set(editingId, it.id)
+                  set(editKey, '')
+                }}>编辑</Button>
+                <Button size="sm" tone="danger" variant="outline" onPress={() => void plugin.request('settings.removeInterface', { id: it.id }).then(loadSettings)}>删除</Button>
+              </Row>
+            </Card>
+          ))}
+        </Stack>
+      )}
+      <DefaultsEditor />
+      <LibraryView />
+    </Stack>
+  )
+}
+
+function InterfaceEditor() {
+  const form = read(editForm) ?? emptyIfaceForm()
+  const isNew = read(editingId) === 'new'
+  const kind = read(editLocal) ? 'local' : 'cloud'
+  const save = async () => {
+    try {
+      await plugin.request('settings.saveInterface', {
+        iface: {
+          id: form.id || undefined,
+          name: form.name,
+          kind,
+          baseUrl: form.baseUrl,
+          defaultModel: form.defaultModel,
+        },
+      })
+      if (read(editKey).trim()) {
+        await plugin.request('key.save', { interfaceId: form.id, key: read(editKey).trim() })
+      }
+      set(editingId, null)
+      await loadSettings()
+    } catch (err: any) {
+      set(notice, { tone: 'danger', text: String(err?.message || err) })
+    }
+  }
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={3}>{isNew ? '新增接口' : `编辑 ${form.name || form.id}`}</Heading>
+        <IconButton icon="close" label="返回" onPress={() => set(editingId, null)} />
+      </Row>
+      <Input label="名称" value={form.name} placeholder="如：云端主接口 / 本地 ComfyUI" onChange={(v) => set(editForm, { ...form, name: v })} />
+      {kind === 'cloud' ? (
+        <Stack gap="sm">
+          <Input label="API 地址" value={form.baseUrl} placeholder="https://api.example.com/v1" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
+          <Input label="默认模型" value={form.defaultModel} placeholder="如 gpt-image-2.6-sunburst" onChange={(v) => set(editForm, { ...form, defaultModel: v })} />
+          <Input label="密钥" type="password" value={read(editKey)} placeholder="sk-…（保存后加密存储，只显示末 4 位）" onChange={(v) => set(editKey, v)} />
+        </Stack>
+      ) : (
+        <Stack gap="sm">
+          <Input label="ComfyUI 地址" value={form.baseUrl} placeholder="http://127.0.0.1:8188" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
+          <Text size="xs" muted>本地接口不需要密钥；工作流模板可在接口配置里指定，默认用插件自带的 模板。</Text>
+        </Stack>
+      )}
+      <Row gap="sm">
+        <Button tone="accent" onPress={() => void save()}>保存</Button>
+        <Button variant="ghost" onPress={() => set(editingId, null)}>取消</Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function DefaultsEditor() {
+  const s = read(settingsData)
+  if (!s) return null
+  return (
+    <Card title="默认生成参数">
+      <Row gap="sm">
+        <Input
+          label="默认画幅"
+          defaultValue={s.defaultSize}
+          onChange={(v) => set(cfgSize, v)}
+        />
+        <Select
+          label="默认张数"
+          defaultValue={String(s.defaultCount)}
+          options={[1, 2, 3, 4].map((n) => ({ value: String(n), label: String(n) }))}
+          onChange={(v) => set(cfgCount, v)}
+        />
+        <Button size="sm" onPress={() => void plugin.request('settings.saveDefaults', { defaultSize: read(cfgSize).trim(), defaultCount: Number(read(cfgCount)) }).then(loadSettings)}>保存</Button>
+      </Row>
+    </Card>
+  )
+}
+
+function LibraryView() {
+  const s = read(settingsData)
+  const pathA = libPathDraft
+  return (
+    <Card title="资产库位置" description={`当前：${s?.libraryRoot || ''}`}>
+      <Stack gap="sm">
+        <Input label="新位置" value={read(pathA)} placeholder="D:\生图资产" onChange={(v) => set(pathA, v)} />
+        <Row gap="xs">
+          <Button size="sm" onPress={async () => {
+            try {
+              const v = await plugin.request('library.validate', { root: read(pathA).trim() })
+              set(notice, v.ok ? { tone: 'success', text: '路径可用' } : { tone: 'danger', text: v.error })
+            } catch (err: any) { set(notice, { tone: 'danger', text: String(err?.message || err) })
+            }
+          }}>校验</Button>
+          <Button size="sm" onPress={() => void plugin.request('library.switchOnly', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>只切换</Button>
+          <Button size="sm" onPress={() => void plugin.request('library.move', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>整库搬迁</Button>
+          <Button size="sm" variant="ghost" onPress={() => void plugin.request('library.reset').then(() => { void loadSettings(); void loadAssets() })}>回到默认</Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+// ---- root ----
+
+export default function Panel() {
+  const v = read(view)
+  const id = read(detailId)
+  const n = read(notice)
+  return (
+    <Stack gap="md">
+      {id !== null && v === 'assets' ? <DetailView /> : (
+        <Stack gap="md">
+          <Header />
+          {n ? <Callout tone={n.tone} title="提示"><Text size="xs">{n.text}</Text></Callout> : null}
+          {v === 'assets' ? <AssetsView /> : v === 'create' ? <CreateView /> : <SettingsView />}
+        </Stack>
+      )}
+    </Stack>
+  )
+}

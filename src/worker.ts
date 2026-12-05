@@ -1,0 +1,475 @@
+// The plugin's worker: generation kernel + asset library + settings/secrets adapters.
+// Orca starts it on the panel's first plugin.request and transpiles this file when it loads.
+
+import path from 'node:path'
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+
+import { checkKey, sniffImage, modelsInclude, pickImageModels } from './shared/校验.js'
+import { ensureLibrary, saveAsset, findAsset, cacheReference, insideLibrary, scanAssets, filterAssets, annotateAsset, deleteAsset, FILE_MB_LIMIT } from './shared/资产库.js'
+import {
+  resolveLibraryRoot, validateLibraryRoot, writeLocator, clearLocator, libraryRoot as sharedLibraryRoot,
+  KIND_LABEL,
+} from './shared/配置.js'
+import { resolveApiKey, saveKey, clearStoredKey, keyMask, hasStoredKey, envKeyFor, readSettings, writeSettings, upsertInterface, removeInterface, setDefaultInterface, resolveInterface, describeInterfaces } from './store.js'
+import { generateWithInterface, describeRoute } from './shared/统一生成.js'
+import { failureReport, fetchModels, validateSize, mimeForName, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
+import { comfyStats, comfyModels } from './shared/ComfyUI.js'
+import { describeTemplate, SLOTS, SLOT_LABEL } from './shared/工作流.js'
+
+import type { AnyOrca } from './types'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+// worker.ts is at src/, so the plugin root is one level up
+const PLUGIN_ROOT = path.resolve(HERE, '..')
+const REF_MAX_BYTES = 20 * 1024 * 1024
+
+// ---- 资产库根目录：环境变量 > 自定义路径（location.json，与旧扩展共用）> 用户主目录默认 ----
+function libRoot(): string {
+  return sharedLibraryRoot()
+}
+
+async function resolveKey(orca: AnyOrca, iface: any) {
+  const resolved = await resolveApiKey(orca, iface)
+  if (iface.kind === 'cloud') {
+    if (!resolved.key) throw new Error(failureReport('配置', resolved.error || '密钥未配置'))
+    const verdict = checkKey(resolved.key)
+    if (!verdict.ok) throw new Error(failureReport('配置', verdict.error))
+  }
+  return resolved
+}
+
+async function assertModelAvailable(opts: { iface: any; apiKey: string; model: string; images?: unknown[] }) {
+  const { iface, apiKey, model, images = [] } = opts
+  if (iface.kind === 'local') return { warning: '' }
+  let payload
+  const { modelCatalogUrl } = await import('./shared/统一生成.js')
+  const catalogUrl = modelCatalogUrl(iface, images)
+  try {
+    payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey, url: catalogUrl })
+  } catch (err: any) {
+    return { warning: `${err?.message || err}，跳过预检直接尝试生成` }
+  }
+  if (!modelsInclude(payload, model)) {
+    const alternatives = pickImageModels(payload)
+    throw new Error(failureReport(
+      '预检',
+      `模型「${model}」不在役` +
+      (alternatives.length ? `；可用图像模型：${alternatives.join('、')}` : '；清单里没有可用图像模型'),
+    ))
+  }
+  return { warning: '' }
+}
+
+// ---- 参考图解析：本地路径 / asset:<id> ----
+
+function readReference(root: string, raw: string) {
+  const token = String(raw || '').trim()
+  if (!token) throw new Error('参考图为空字符串')
+
+  if (token.startsWith('asset:')) {
+    const id = token.slice(6)
+    const rec = findAsset(root, id)
+    if (!rec) throw new Error(`参考图资产不存在：${id}`)
+    const abs = insideLibrary(root, rec.file)
+    if (!abs) throw new Error('参考图路径越界')
+    const bytes = fs.readFileSync(abs)
+    return { bytes, name: path.basename(rec.file), mime: mimeForName(rec.file), assetId: rec.id }
+  }
+
+  const abs = path.isAbsolute(token) ? token : path.resolve(token)
+  let st
+  try {
+    st = fs.statSync(abs)
+  } catch {
+    throw new Error(`参考图不存在：${token}`)
+  }
+  if (!st.isFile()) throw new Error(`参考图不是文件：${token}`)
+  if (st.size > REF_MAX_BYTES) throw new Error(`参考图过大（${(st.size / 1048576).toFixed(1)}MB，上限 20MB）：${token}`)
+  const bytes = fs.readFileSync(abs)
+  const name = path.basename(abs)
+  if (!sniffImage(bytes)) throw new Error(`参考图不是有效 PNG/JPEG：${token}`)
+  return { bytes, name, mime: mimeForName(name), localPath: abs }
+}
+
+function referenceRecord(root: string, ref: any) {
+  if (ref.assetId) return { kind: 'asset', id: ref.assetId, name: ref.name }
+  const file = cacheReference(root, ref.bytes, ref.name)
+  return { kind: 'path', path: ref.localPath, file, name: ref.name }
+}
+
+function summarizeUsage(usage: any): string {
+  if (!usage || typeof usage !== 'object') return ''
+  const total = usage.total_tokens
+  const img = usage.output_tokens_details?.image_tokens ?? usage.completion_tokens_details?.image_tokens
+  if (!Number.isFinite(total) && !Number.isFinite(img)) return ''
+  const parts: string[] = []
+  if (Number.isFinite(total)) parts.push(`${total} tokens`)
+  if (Number.isFinite(img)) parts.push(`其中图片 ${img}`)
+  return parts.join('，')
+}
+
+async function prepare(orca: AnyOrca, opts: { interfaceId?: string; model?: string } = {}) {
+  const settings = await readSettings(orca)
+  const wanted = typeof opts.interfaceId === 'string' ? opts.interfaceId.trim() : ''
+  const picked = resolveInterface(settings, wanted)
+  if (!picked.interface) {
+    const list = describeInterfaces(settings)
+    throw new Error(failureReport(
+      '配置',
+      picked.error +
+      (list.length ? `；现有接口：${list.map((it: any) => `${it.name}(${it.id}·${it.kindLabel})`).join('、')}` : ''),
+    ))
+  }
+  const iface: any = picked.interface
+  const resolved = await resolveKey(orca, iface)
+  const model = typeof opts.model === 'string' && opts.model.trim() ? opts.model.trim() : (iface.defaultModel || '')
+  return { settings, iface, resolved, model }
+}
+
+async function runGenerate(orca: AnyOrca, input: any, post: (stage: string) => void, slot = '') {
+  const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+  if (!prompt) throw new Error('prompt 不能为空')
+
+  const prepared = await prepare(orca, { interfaceId: input.interface, model: input.model })
+  const { settings, iface, resolved, model } = prepared
+  if (iface.kind === 'cloud' && !model) {
+    throw new Error(failureReport('配置', `接口「${iface.name}」没有默认模型：请在面板里设定，或调用时传 model`))
+  }
+
+  const size = validateSize(input.size || settings.defaultSize, settings.defaultSize)
+  const count = iface.kind === 'local'
+    ? 1
+    : Math.min(MAX_COUNT, Math.max(1, Math.round(Number(input.count) || settings.defaultCount || 1)))
+  const transparent = input.transparent === true
+
+  const inputImages: string[] = Array.isArray(input.images) ? input.images.filter((s: unknown): s is string => typeof s === 'string' && !!s.trim()) : []
+  if (inputImages.length > MAX_REFERENCES) throw new Error(`参考图最多 ${MAX_REFERENCES} 张（收到 ${inputImages.length} 张）`)
+  if (slot === 'i2i' && !inputImages.length) throw new Error('图生图需要至少 1 张参考图')
+  if (iface.kind === 'local' && slot === 't2i' && inputImages.length) throw new Error('文生图不接受参考图；要带参考图请走图生图')
+
+  let refs: any[] = []
+  if (inputImages.length) {
+    post(`读取参考图（${inputImages.length} 张）…`)
+    refs = inputImages.map((raw) => readReference(libRoot(), raw))
+  }
+
+  if (iface.kind === 'cloud') post('核验模型…')
+  else post(`本地工作流：${iface.baseUrl}`)
+  const pre = await assertModelAvailable({ iface, apiKey: resolved.key, model, images: refs })
+
+  let out: any
+  try {
+    out = await generateWithInterface({
+      iface,
+      apiKey: resolved.key,
+      extRoot: PLUGIN_ROOT,
+      prompt,
+      size,
+      count,
+      images: refs,
+      transparent,
+      model,
+      slot,
+    }, async (status: string) => post(status))
+  } catch (err: any) {
+    throw new Error(failureReport(slot === 'video' ? '视频' : '生成', String(err?.message || err)))
+  }
+
+  post('验证图片并入库…')
+  const libPaths = ensureLibrary(libRoot())
+  const refRecords = refs.map((r) => referenceRecord(libRoot(), r))
+  const saved: any[] = []
+  for (const [i, result] of (out.results as any[]).entries()) {
+    const info = sniffImage(result.bytes)
+    if (!info) {
+      fs.mkdirSync(libPaths.runtime, { recursive: true })
+      const dump = path.join(libPaths.runtime, `无效响应-${Date.now()}-${i}.bin`)
+      fs.writeFileSync(dump, result.bytes)
+      throw new Error(failureReport('验证', `第 ${i + 1} 张不是有效 PNG/JPEG（原字节已留存 ${dump}）`))
+    }
+    const record = saveAsset(libRoot(), result.bytes, {
+      sessionId: null,
+      sessionTitle: null,
+      projectDirectory: null,
+      prompt: out.prompt,
+      model: out.model,
+      apiSize: out.requestedSize,
+      requestedSize: out.requestedSize,
+      width: info.width,
+      height: info.height,
+      format: info.type,
+      alpha: info.type === 'png',
+      source: iface.kind === 'local' ? 'comfyui' : 'cloud',
+      interfaceId: iface.id,
+      interfaceName: iface.name,
+      interfaceKind: iface.kind,
+      baseUrl: iface.baseUrl,
+      endpoint: out.endpoint,
+      workflow: out.slot || '',
+      referenceIds: refRecords.filter((r) => r.kind === 'asset').map((r) => r.id),
+      references: refRecords,
+      usage: out.usage,
+      tags: Array.isArray(input.tags) ? input.tags : [],
+      note: typeof input.note === 'string' ? input.note : '',
+    })
+    saved.push({ record, info })
+  }
+
+  const warnings = [resolved.warning, pre.warning, ...out.warnings].filter(Boolean) as string[]
+  const where = iface.kind === 'local' ? `本地 ComfyUI · ${(SLOT_LABEL as any)[out.slot] || out.slot}` : `云端 ${iface.baseUrl}`
+  const lines = [
+    saved.length === 1
+      ? `已生成并入库：${path.join(libRoot(), saved[0].record.file)}`
+      : `已生成 ${saved.length} 张并入库：`,
+    ...(saved.length === 1 ? [] : saved.map((s, i) => `  ${i + 1}. ${path.join(libRoot(), s.record.file)}`)),
+    `接口 ${iface.name}（${(KIND_LABEL as any)[iface.kind] || iface.kind}，${where}）`,
+    `模型 ${out.model || model}，请求尺寸 ${out.requestedSize}` +
+      `，实际 ${saved[0].info.width}x${saved[0].info.height}` +
+      (saved.length > 1 ? '（首张）' : ''),
+    refRecords.length ? `参考图 ${refRecords.length} 张：${refRecords.map((r) => r.name).join('、')}` : '',
+    summarizeUsage(out.usage) ? `用量：${summarizeUsage(out.usage)}` : '',
+    `资产 id：${saved.map((s) => s.record.id).join('、')}`,
+    warnings.length ? `提示：${warnings.join('；')}` : '',
+  ]
+  return {
+    lines: lines.filter(Boolean).join('\n'),
+    assets: saved.map((s) => ({
+      id: s.record.id,
+      file: s.record.file,
+      width: s.info.width,
+      height: s.info.height,
+      format: s.info.type,
+    })),
+  }
+}
+
+// ---- 图片字节 → 面板（base64，受 1 MiB 应答上限约束，面板缩略图用小图）----
+
+function readAssetBytes(root: string, rec: any): { ok: true; bytes: Buffer } | { ok: false; error: string } {
+  const abs = insideLibrary(root, rec.file)
+  if (!abs) return { ok: false, error: '路径越界' }
+  try {
+    return { ok: true, bytes: fs.readFileSync(abs) }
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err) }
+  }
+}
+
+export default function activate(orca: AnyOrca) {
+  // ---- 资产 ----
+  orca.panels.handle('assets.list', async (input: any) => {
+    const root = libRoot()
+    const { assets: all, warnings: scanWarnings } = scanAssets(root)
+    const filtered = filterAssets(all, {
+      q: typeof input?.q === 'string' ? input.q : '',
+      tag: typeof input?.tag === 'string' ? input.tag : '',
+      sessionId: input?.sessionOnly ? '__none__' : undefined, // worker 侧无会话概念，sessionOnly 视图先空
+    })
+    const tags = [...new Set(all.flatMap((a: any) => a.tags || []))].sort()
+    // 列表只带记录，不带图；面板要图再取 thumbnails
+    return {
+      assets: filtered.map((a: any) => ({
+        id: a.id, file: a.file, prompt: a.prompt, model: a.model,
+        width: a.width, height: a.height, format: a.format, alpha: a.alpha,
+        bytes: a.bytes, createdAt: a.createdAt, tags: a.tags, note: a.note,
+        referenceCount: Array.isArray(a.references) ? a.references.length : 0,
+        interfaceName: a.interfaceName, interfaceKind: a.interfaceKind,
+      })),
+      total: all.length,
+      tags,
+      root,
+    }
+  })
+
+  orca.panels.handle('assets.thumbnail', async (input: any) => {
+    const rec = findAsset(libRoot(), String(input?.id || ''))
+    if (!rec) throw new Error(`资产不存在：${input?.id}`)
+    const read = readAssetBytes(libRoot(), rec)
+    if (!read.ok) throw new Error(read.error)
+    if (read.bytes.length > 900_000) {
+      // 大图不内联，让面板用 export 通道
+      return { tooLarge: true, bytes: rec.bytes }
+    }
+    return { dataUrl: `data:image/${rec.format === 'png' ? 'png' : 'jpeg'};base64,${read.bytes.toString('base64')}` }
+  })
+
+  orca.panels.handle('assets.annotate', async (input: any) => {
+    const rec = annotateAsset(libRoot(), String(input?.id || ''), {
+      tags: Array.isArray(input?.tags) ? input.tags : [],
+      note: typeof input?.note === 'string' ? input.note : '',
+    })
+    orca.panels.post('assets.changed', { id: rec.id })
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('assets.delete', async (input: any) => {
+    deleteAsset(libRoot(), String(input?.id || ''))
+    orca.panels.post('assets.changed', { id: String(input?.id || '') })
+    return { ok: true as const }
+  })
+
+  // ---- 设置：接口 ----
+  orca.panels.handle('settings.get', async () => {
+    const settings = await readSettings(orca)
+    const list = describeInterfaces(settings)
+    const withKeys = []
+    for (const it of list) {
+      const iface = settings.interfaces.find((x: any) => x.id === it.id) || it
+      const ready = await hasStoredKey(orca, iface.id)
+      const mask = ready ? await keyMask(orca, iface.id) : ''
+      withKeys.push({
+        ...it,
+        keyReady: iface.kind === 'local' ? (ready || Boolean(process.env[envKeyFor(iface.id)])) : ready || Boolean(process.env[envKeyFor(iface.id)]),
+        keyMask: mask,
+        keyEnvName: envKeyFor(iface.id),
+      })
+    }
+    return {
+      interfaces: withKeys,
+      defaultInterface: settings.defaultInterface,
+      defaultSize: settings.defaultSize,
+      defaultCount: settings.defaultCount,
+      libraryRoot: libRoot(),
+    }
+  })
+
+  orca.panels.handle('settings.saveInterface', async (input: any) => {
+    const saved = await upsertInterface(orca, input?.iface || {})
+    orca.panels.post('settings.changed', {})
+    return { settings: saved }
+  })
+
+  orca.panels.handle('settings.removeInterface', async (input: any) => {
+    const saved = await removeInterface(orca, String(input?.id || ''))
+    orca.panels.post('settings.changed', {})
+    return { settings: saved }
+  })
+
+  orca.panels.handle('settings.setDefault', async (input: any) => {
+    const saved = await setDefaultInterface(orca, String(input?.id || ''))
+    orca.panels.post('settings.changed', {})
+    return { settings: saved }
+  })
+
+  orca.panels.handle('settings.saveDefaults', async (input: any) => {
+    const saved = await writeSettings(orca, {
+      defaultSize: input?.defaultSize,
+      defaultCount: input?.defaultCount,
+    })
+    orca.panels.post('settings.changed', {})
+    return { settings: saved }
+  })
+
+  // ---- 密钥 ----
+  orca.panels.handle('key.save', async (input: any) => {
+    const id = String(input?.interfaceId || '')
+    if (!id) throw new Error('缺少接口 id')
+    const plain = String(input?.key || '')
+    if (!plain.trim()) throw new Error('密钥为空')
+    await saveKey(orca, id, plain.trim())
+    return { mask: await keyMask(orca, id) }
+  })
+
+  orca.panels.handle('key.clear', async (input: any) => {
+    await clearStoredKey(orca, String(input?.interfaceId || ''))
+    return { ok: true as const }
+  })
+
+  // ---- 模型 ----
+  orca.panels.handle('models.pull', async (input: any) => {
+    const { settings, iface, resolved } = await prepare(orca, { interfaceId: String(input?.interfaceId || '') })
+    if (iface.kind === 'local') {
+      const models = await comfyModels(iface.baseUrl)
+      return { models, source: 'comfyui' as const }
+    }
+    const payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey: resolved.key, url: '' })
+    const { pickImageModelIds } = await import('./shared/模型.js')
+    return { models: pickImageModelIds(payload), source: 'cloud' as const }
+  })
+
+  orca.panels.handle('comfy.probe', async (input: any) => {
+    const id = String(input?.interfaceId || '')
+    const settings = await readSettings(orca)
+    const iface = (settings.interfaces || []).find((it: any) => it.id === id)
+    if (!iface || iface.kind !== 'local') throw new Error('不是本地 ComfyUI 接口')
+    const stats = await comfyStats(iface.baseUrl)
+    return stats
+  })
+
+  // ---- 资产库位置 ----
+  orca.panels.handle('library.validate', async (input: any) => {
+    const result = validateLibraryRoot(String(input?.root || ''))
+    return result
+  })
+
+  orca.panels.handle('library.move', async (input: any) => {
+    const target = String(input?.root || '')
+    const verdict = validateLibraryRoot(target)
+    if (!verdict.ok) throw new Error(verdict.error)
+    const { moveLibrary } = await import('./shared/资产库.js')
+    const result = await moveLibrary(libRoot(), target, {})
+    writeLocator(target)
+    orca.panels.post('settings.changed', {})
+    return result
+  })
+
+  orca.panels.handle('library.switchOnly', async (input: any) => {
+    const target = String(input?.root || '')
+    const verdict = validateLibraryRoot(target)
+    if (!verdict.ok) throw new Error(verdict.error)
+    writeLocator(target)
+    orca.panels.post('settings.changed', {})
+    return { root: target }
+  })
+
+  orca.panels.handle('library.reset', async () => {
+    clearLocator()
+    orca.panels.post('settings.changed', {})
+    return { root: libRoot() }
+  })
+
+  // ---- 生成（面板「创作」）----
+  orca.panels.handle('generate.start', async (input: any, _ctx?: unknown) => {
+    const job = {
+      id: `job-${Date.now().toString(36)}`,
+      status: 'running' as 'running' | 'done' | 'failed',
+      stage: '准备…',
+      startedAt: Date.now(),
+      error: '',
+      result: null as any,
+    }
+    // 后台跑，进度用事件推；请求立即返回 jobId
+    void (async () => {
+      try {
+        const r = await runGenerate(orca, input, (stage) => {
+          job.stage = stage
+          orca.panels.post('generate.progress', { id: job.id, stage })
+        }, input?.slot === 'i2i' ? 'i2i' : '')
+        job.status = 'done'
+        job.result = r
+        orca.panels.post('generate.done', { id: job.id, result: r })
+      } catch (err: any) {
+        job.status = 'failed'
+        job.error = String(err?.message || err)
+        orca.panels.post('generate.failed', { id: job.id, error: job.error })
+      }
+    })()
+    return { id: job.id }
+  })
+
+  orca.panels.handle('assets.exportFile', async (input: any) => {
+    // 导出由面板经 files.saveAs 完成（需要用户手势）；这里只回字节
+    const rec = findAsset(libRoot(), String(input?.id || ''))
+    if (!rec) throw new Error(`资产不存在：${input?.id}`)
+    const read = readAssetBytes(libRoot(), rec)
+    if (!read.ok) throw new Error(read.error)
+    // 1 MiB 应答上限：超过就拒绝，提示用文件路径
+    if (read.bytes.length > 900_000) {
+      const abs = insideLibrary(libRoot(), rec.file)
+      return { tooLarge: true as const, path: abs || rec.file, bytes: rec.bytes }
+    }
+    return { data: read.bytes.toString('base64'), name: path.basename(rec.file), mime: mimeForName(rec.file) }
+  })
+}
