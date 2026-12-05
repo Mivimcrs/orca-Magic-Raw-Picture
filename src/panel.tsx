@@ -613,6 +613,17 @@ function ModelPicker(props: {
       }
       return
     }
+    // 已保存接口：编辑器里刚输入的密钥可能还没落盘 → 先保存（有输入才写），再拉取
+    try {
+      if (read(editKey).trim()) {
+        await plugin.request('key.save', { interfaceId: props.interfaceId, key: read(editKey).trim() })
+        set(editKey, '') // 已落盘，清空输入框（避免误以为还没保存）
+        await loadSettings()
+      }
+    } catch (err: any) {
+      set(notice, { tone: 'danger', text: `密钥保存失败：${String(err?.message || err)}` })
+      return
+    }
     await pullModels(props.interfaceId)
   }
   const loadingNow = key === '__unsaved__'
