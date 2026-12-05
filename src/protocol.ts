@@ -31,9 +31,44 @@ export type InterfaceSummary = {
   enabled: boolean
   isDefault: boolean
   workflows?: Record<string, string>
-  keyReady: boolean
-  keyMask: string
-  keyEnvName: string
+  comfy?: Record<string, unknown>
+  templates?: Array<{ slot: string; label: string; path: string; source: string; exists: boolean; nodes?: number }>
+  key: {
+    hasKey: boolean
+    masked: string
+    source: string
+    stored: boolean
+    envName: string
+    error: string
+  }
+}
+
+export type LibraryInfo = {
+  root: string
+  source: string
+  custom: string
+  envRoot: string
+  defaultRoot: string
+  locatorPath: string
+  updatedAt: number
+  locked: boolean
+  pendingMove: Record<string, unknown> | null
+}
+
+export type ModelInfo = { id: string; known: boolean; group?: string; note?: string }
+
+export type TemplateInfo = { slot: string; label: string; path: string; source: string; exists: boolean; nodes?: number }
+
+export type GenerateJob = {
+  id: string
+  status: 'running' | 'done' | 'failed'
+  phase: string
+  pct: number
+  startedAt: number
+  prompt: string
+  interfaceId?: string
+  error: string
+  result?: { lines: string; assets: Array<{ id: string; file: string; width: number; height: number; format: string }> } | null
 }
 
 export type SettingsShape = {
@@ -72,11 +107,16 @@ declare module 'orca' {
         defaultInterface: string
         defaultSize: string
         defaultCount: number
+        timeoutMs: number
+        kinds: Array<{ value: string; label: string }>
+        comfyAspects: Array<{ label: string; value: string }>
+        workflowSlots: Array<{ value: string; label: string }>
+        library: LibraryInfo
         libraryRoot: string
       }
     }
     'settings.saveInterface': {
-      input: { iface: Record<string, unknown> }
+      input: { iface: Record<string, unknown>; apiKey?: string }
       output: { settings: SettingsShape }
     }
     'settings.removeInterface': {
@@ -88,7 +128,7 @@ declare module 'orca' {
       output: { settings: SettingsShape }
     }
     'settings.saveDefaults': {
-      input: { defaultSize?: string; defaultCount?: number }
+      input: { defaultSize?: string; defaultCount?: number; timeoutMs?: number }
       output: { settings: SettingsShape }
     }
     'key.save': {
@@ -101,7 +141,18 @@ declare module 'orca' {
     }
     'models.pull': {
       input: { interfaceId: string }
-      output: { models: string[]; source: 'cloud' | 'comfyui' }
+      output: {
+        ok: boolean
+        kind: 'cloud' | 'local'
+        error?: string
+        interfaceId: string
+        defaultModel?: string
+        manual: string[]
+        total?: number
+        local?: Record<string, string[]>
+        models: ModelInfo[]
+        templates?: TemplateInfo[]
+      }
     }
     'comfy.probe': {
       input: { interfaceId: string }
@@ -137,11 +188,15 @@ declare module 'orca' {
       }
       output: { id: string }
     }
+    'generate.get': {
+      input: { id: string }
+      output: GenerateJob
+    }
   }
   interface PluginPanelEvents {
     'assets.changed': { id: string }
     'settings.changed': Record<string, never>
-    'generate.progress': { id: string; stage: string }
+    'generate.progress': { id: string; phase: string; pct: number }
     'generate.done': { id: string; result: { lines: string; assets: Array<{ id: string; file: string; width: number; height: number; format: string }> } }
     'generate.failed': { id: string; error: string }
   }

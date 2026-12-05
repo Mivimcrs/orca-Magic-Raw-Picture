@@ -27,7 +27,7 @@ import {
   update,
   type PanelContext,
 } from 'orca'
-import type { AssetSummary, InterfaceSummary } from './protocol'
+import type { AssetSummary, InterfaceSummary, LibraryInfo } from './protocol'
 
 // ---- state ----
 
@@ -63,6 +63,11 @@ const settingsData = atom<{
   defaultInterface: string
   defaultSize: string
   defaultCount: number
+  timeoutMs: number
+  kinds: Array<{ value: string; label: string }>
+  comfyAspects: Array<{ label: string; value: string }>
+  workflowSlots: Array<{ value: string; label: string }>
+  library: LibraryInfo
   libraryRoot: string
 } | null>(null)
 const editingId = atom<string | null>(null) // null=列表, 'new'=新建, 其它=编辑该接口
@@ -114,7 +119,7 @@ async function loadThumb(id: string): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('assets.changed', () => { void loadAssets() }))
   ctx.subscriptions.push(plugin.on('settings.changed', () => { void loadSettings() }))
-  ctx.subscriptions.push(plugin.on('generate.progress', ({ stage }) => { set(genStage, stage) }))
+  ctx.subscriptions.push(plugin.on('generate.progress', ({ phase }) => { set(genStage, phase) }))
   ctx.subscriptions.push(plugin.on('generate.done', ({ result }) => {
     set(generating, false)
     set(genStage, '')
@@ -468,7 +473,7 @@ function SettingsView() {
           {list.map((it) => (
             <Card key={it.id} title={`${it.name}${it.isDefault ? ' ★' : ''}`} description={`${it.kindLabel} · ${it.baseUrl || '(未填地址)'} · 默认模型 ${it.defaultModel || '(未设)'}`}>
               <Row gap="xs">
-                {it.keyReady ? <Badge tone="success">密钥就绪 {it.keyMask}</Badge> : it.kind === 'cloud' ? <Badge tone="warning">缺密钥</Badge> : <Badge>无需密钥</Badge>}
+                {it.key.hasKey ? <Badge tone="success">密钥就绪 {it.key.masked}</Badge> : it.kind === 'cloud' ? <Badge tone="warning">缺密钥</Badge> : <Badge>无需密钥</Badge>}
                 {it.isDefault ? <Badge tone="accent">默认</Badge> : null}
               </Row>
               <Row gap="xs">
@@ -476,7 +481,8 @@ function SettingsView() {
                 <Button size="sm" variant="outline" onPress={() => {
                   set(editForm, {
                     id: it.id, name: it.name, kind: it.kind, baseUrl: it.baseUrl, defaultModel: it.defaultModel,
-                  })
+                    comfy: (it as any).comfy ? JSON.parse(JSON.stringify((it as any).comfy)) : {},
+                  } as any)
                   set(editLocal, it.kind === 'local')
                   set(editingId, it.id)
                   set(editKey, '')
@@ -497,6 +503,17 @@ function InterfaceEditor() {
   const form = read(editForm) ?? emptyIfaceForm()
   const isNew = read(editingId) === 'new'
   const kind = read(editLocal) ? 'local' : 'cloud'
+  // 本地接口的 comfy 参数（对齐原面板设置页）
+  const comfy: any = (form as any).comfy ?? {}
+  const setComfy = (k: string, v: string) => {
+    const next: any = { ...comfy }
+    if (k === 't2i' || k === 'i2i') {
+      next.workflows = { ...(comfy.workflows || {}), [k]: v }
+    } else {
+      next[k] = v
+    }
+    set(editForm, { ...form, comfy: next } as any)
+  }
   const save = async () => {
     try {
       await plugin.request('settings.saveInterface', {
@@ -506,6 +523,7 @@ function InterfaceEditor() {
           kind,
           baseUrl: form.baseUrl,
           defaultModel: form.defaultModel,
+          ...(kind === 'local' ? { comfy } : {}),
         },
       })
       if (read(editKey).trim()) {
@@ -524,6 +542,7 @@ function InterfaceEditor() {
         <IconButton icon="close" label="返回" onPress={() => set(editingId, null)} />
       </Row>
       <Input label="名称" value={form.name} placeholder="如：云端主接口 / 本地 ComfyUI" onChange={(v) => set(editForm, { ...form, name: v })} />
+      <Switch label="本地 ComfyUI 接口" checked={read(editLocal)} onChange={(v) => set(editLocal, v)} />
       {kind === 'cloud' ? (
         <Stack gap="sm">
           <Input label="API 地址" value={form.baseUrl} placeholder="https://api.example.com/v1" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
@@ -533,7 +552,25 @@ function InterfaceEditor() {
       ) : (
         <Stack gap="sm">
           <Input label="ComfyUI 地址" value={form.baseUrl} placeholder="http://127.0.0.1:8188" onChange={(v) => set(editForm, { ...form, baseUrl: v })} />
-          <Text size="xs" muted>本地接口不需要密钥；工作流模板可在接口配置里指定，默认用插件自带的 模板。</Text>
+          <Text size="xs" muted>本地接口不需要密钥；工作流模板默认用插件自带模板，可在下方填自定义 API 模板路径覆盖。</Text>
+          <Input
+            label="文生图模板路径"
+            defaultValue={comfy.workflows?.t2i || ''}
+            placeholder="留空用自带模板"
+            onChange={(v) => setComfy('t2i', v)}
+          />
+          <Input
+            label="图生图模板路径"
+            defaultValue={comfy.workflows?.i2i || ''}
+            placeholder="留空用自带模板"
+            onChange={(v) => setComfy('i2i', v)}
+          />
+          <Input label="反向提示词" defaultValue={comfy.negative || ''} onChange={(v) => setComfy('negative', v)} />
+          <Row gap="sm">
+            <Input label="步数" defaultValue={comfy.steps ? String(comfy.steps) : ''} placeholder="25" onChange={(v) => setComfy('steps', v)} />
+            <Input label="CFG" defaultValue={comfy.cfg ? String(comfy.cfg) : ''} placeholder="2.5" onChange={(v) => setComfy('cfg', v)} />
+          </Row>
+          <Text size="xs" muted>模板路径按槽位覆盖：只填想换的槽位，其它槽位继续用自带模板。</Text>
         </Stack>
       )}
       <Row gap="sm">
@@ -569,10 +606,15 @@ function DefaultsEditor() {
 
 function LibraryView() {
   const s = read(settingsData)
+  const lib = s?.library
   const pathA = libPathDraft
   return (
-    <Card title="资产库位置" description={`当前：${s?.libraryRoot || ''}`}>
+    <Card title="资产库位置" description={`当前：${lib?.root || s?.libraryRoot || ''}`}>
       <Stack gap="sm">
+        <Text size="xs" muted>
+          来源：{lib?.source === 'env' ? '环境变量 IMAGE_ASSETS_ROOT（锁定，改路径不生效）' : lib?.source === 'custom' ? '自定义路径' : '出厂默认'}
+          {lib?.locked ? ' · 已锁' : ''}{lib?.pendingMove ? ' · 有未完成的搬迁' : ''}
+        </Text>
         <Input label="新位置" value={read(pathA)} placeholder="D:\生图资产" onChange={(v) => set(pathA, v)} />
         <Row gap="xs">
           <Button size="sm" onPress={async () => {
@@ -582,9 +624,9 @@ function LibraryView() {
             } catch (err: any) { set(notice, { tone: 'danger', text: String(err?.message || err) })
             }
           }}>校验</Button>
-          <Button size="sm" onPress={() => void plugin.request('library.switchOnly', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>只切换</Button>
-          <Button size="sm" onPress={() => void plugin.request('library.move', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>整库搬迁</Button>
-          <Button size="sm" variant="ghost" onPress={() => void plugin.request('library.reset').then(() => { void loadSettings(); void loadAssets() })}>回到默认</Button>
+          <Button size="sm" disabled={lib?.locked} onPress={() => void plugin.request('library.switchOnly', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>只切换</Button>
+          <Button size="sm" disabled={lib?.locked} onPress={() => void plugin.request('library.move', { root: read(pathA).trim() }).then(() => { void loadSettings(); void loadAssets() })}>整库搬迁</Button>
+          <Button size="sm" variant="ghost" disabled={lib?.locked} onPress={() => void plugin.request('library.reset').then(() => { void loadSettings(); void loadAssets() })}>回到默认</Button>
         </Row>
       </Stack>
     </Card>

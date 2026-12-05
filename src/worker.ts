@@ -7,15 +7,17 @@ import { fileURLToPath } from 'node:url'
 
 
 import { checkKey, sniffImage, modelsInclude, pickImageModels } from './shared/校验.js'
-import { ensureLibrary, saveAsset, findAsset, cacheReference, insideLibrary, scanAssets, filterAssets, annotateAsset, deleteAsset, FILE_MB_LIMIT } from './shared/资产库.js'
+import { ensureLibrary, saveAsset, findAsset, cacheReference, insideLibrary, scanAssets, filterAssets, annotateAsset, deleteAsset, FILE_MB_LIMIT, pendingMove as sharedPendingMove } from './shared/资产库.js'
 import {
   resolveLibraryRoot, validateLibraryRoot, writeLocator, clearLocator, libraryRoot as sharedLibraryRoot,
+  locatorPath, readLocator, INTERFACE_KINDS,
   KIND_LABEL,
 } from './shared/配置.js'
 import { resolveApiKey, saveKey, clearStoredKey, keyMask, hasStoredKey, envKeyFor, readSettings, writeSettings, upsertInterface, removeInterface, setDefaultInterface, resolveInterface, describeInterfaces } from './store.js'
 import { generateWithInterface, describeRoute } from './shared/统一生成.js'
 import { failureReport, fetchModels, validateSize, mimeForName, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
-import { comfyStats, comfyModels } from './shared/ComfyUI.js'
+import { describeModels as sharedDescribeModels } from './shared/模型.js'
+import { comfyStats, comfyModels, COMFY_ASPECTS } from './shared/ComfyUI.js'
 import { describeTemplate, SLOTS, SLOT_LABEL } from './shared/工作流.js'
 
 import type { AnyOrca } from './types'
@@ -257,6 +259,16 @@ function readAssetBytes(root: string, rec: any): { ok: true; bytes: Buffer } | {
   }
 }
 
+// ---- 生成任务注册表：进度可补拉（对齐原 service GET /generate/:id）----
+
+const jobs = new Map<string, any>()
+const JOB_KEEP = 30
+
+function pruneJobs(): void {
+  const list = [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt)
+  for (const j of list.slice(JOB_KEEP)) jobs.delete(j.id)
+}
+
 export default function activate(orca: AnyOrca) {
   // ---- 资产 ----
   orca.panels.handle('assets.list', async (input: any) => {
@@ -310,33 +322,64 @@ export default function activate(orca: AnyOrca) {
     return { ok: true as const }
   })
 
-  // ---- 设置：接口 ----
+  // ---- 设置：接口（富配置视图，对齐原 service configView）----
   orca.panels.handle('settings.get', async () => {
     const settings = await readSettings(orca)
     const list = describeInterfaces(settings)
-    const withKeys = []
+    const library = resolveLibraryRoot()
+    const interfaces = []
     for (const it of list) {
-      const iface = settings.interfaces.find((x: any) => x.id === it.id) || it
+      const iface: any = settings.interfaces.find((x: any) => x.id === it.id) || it
       const ready = await hasStoredKey(orca, iface.id)
       const mask = ready ? await keyMask(orca, iface.id) : ''
-      withKeys.push({
+      const envName = envKeyFor(iface.id)
+      const hasEnv = Boolean(process.env[envName])
+      interfaces.push({
         ...it,
-        keyReady: iface.kind === 'local' ? (ready || Boolean(process.env[envKeyFor(iface.id)])) : ready || Boolean(process.env[envKeyFor(iface.id)]),
-        keyMask: mask,
-        keyEnvName: envKeyFor(iface.id),
+        comfy: iface.kind === 'local' ? iface.comfy : undefined,
+        templates: iface.kind === 'local'
+          ? SLOTS.map((slot) => describeTemplate(PLUGIN_ROOT, slot, iface.comfy?.workflows?.[slot]))
+          : [],
+        key: {
+          hasKey: iface.kind === 'local' ? (ready || hasEnv) : (ready || hasEnv),
+          masked: mask,
+          source: ready ? 'secrets' : (hasEnv ? 'env' : 'none'),
+          stored: ready,
+          envName,
+          error: iface.kind === 'cloud' && !ready && !hasEnv ? '未配置密钥' : '',
+        },
       })
     }
     return {
-      interfaces: withKeys,
+      interfaces,
       defaultInterface: settings.defaultInterface,
       defaultSize: settings.defaultSize,
       defaultCount: settings.defaultCount,
-      libraryRoot: libRoot(),
+      timeoutMs: settings.timeoutMs,
+      kinds: INTERFACE_KINDS.map((k) => ({ value: k, label: (KIND_LABEL as any)[k] || k })),
+      comfyAspects: COMFY_ASPECTS.map((a) => ({ label: a.label, value: a.value })),
+      workflowSlots: SLOTS.map((s) => ({ value: s, label: (SLOT_LABEL as any)[s] || s })),
+      library: {
+        root: library.root,
+        source: library.source,
+        custom: library.custom,
+        envRoot: library.envRoot,
+        defaultRoot: library.defaultRoot,
+        locatorPath: locatorPath(),
+        updatedAt: library.updatedAt,
+        locked: library.source === 'env',
+        pendingMove: sharedPendingMove(library.root),
+      },
+      libraryRoot: library.root,
     }
   })
 
   orca.panels.handle('settings.saveInterface', async (input: any) => {
     const saved = await upsertInterface(orca, input?.iface || {})
+    // 行内密钥（对齐原 POST /interfaces：可同时带 apiKey）
+    if (typeof input?.apiKey === 'string' && input.apiKey.trim()) {
+      await saveKey(orca, (input.iface as any).id, input.apiKey.trim())
+    }
     orca.panels.post('settings.changed', {})
     return { settings: saved }
   })
@@ -354,10 +397,11 @@ export default function activate(orca: AnyOrca) {
   })
 
   orca.panels.handle('settings.saveDefaults', async (input: any) => {
-    const saved = await writeSettings(orca, {
-      defaultSize: input?.defaultSize,
-      defaultCount: input?.defaultCount,
-    })
+    const patch: Record<string, unknown> = {}
+    for (const k of ['defaultSize', 'defaultCount', 'timeoutMs']) {
+      if (input?.[k] !== undefined) patch[k] = input[k]
+    }
+    const saved = Object.keys(patch).length ? await writeSettings(orca, patch) : await readSettings(orca)
     orca.panels.post('settings.changed', {})
     return { settings: saved }
   })
@@ -377,16 +421,77 @@ export default function activate(orca: AnyOrca) {
     return { ok: true as const }
   })
 
-  // ---- 模型 ----
+  // ---- 模型（分组视图，对齐原 GET /models）----
   orca.panels.handle('models.pull', async (input: any) => {
     const { settings, iface, resolved } = await prepare(orca, { interfaceId: String(input?.interfaceId || '') })
+    const manual: string[] = Array.isArray(iface.models) ? iface.models : []
     if (iface.kind === 'local') {
-      const models = await comfyModels(iface.baseUrl)
-      return { models, source: 'comfyui' as const }
+      try {
+        const m = await comfyModels(iface.baseUrl)
+        return {
+          ok: true as const,
+          kind: 'local' as const,
+          interfaceId: iface.id,
+          manual,
+          defaultModel: iface.defaultModel,
+          local: m,
+          models: [
+            ...m.unets.map((x: string) => ({ id: x, known: true, group: '扩散模型', note: '来自 ComfyUI object_info' })),
+            ...m.loras.map((x: string) => ({ id: x, known: false, group: 'LoRA', note: '' })),
+            ...m.clips.map((x: string) => ({ id: x, known: false, group: '文本编码器', note: '' })),
+            ...m.vaes.map((x: string) => ({ id: x, known: false, group: 'VAE', note: '' })),
+          ],
+          templates: SLOTS.map((slot) => describeTemplate(PLUGIN_ROOT, slot, iface.comfy?.workflows?.[slot])),
+        }
+      } catch (err: any) {
+        return {
+          ok: false as const,
+          kind: 'local' as const,
+          error: String(err?.message || err),
+          interfaceId: iface.id,
+          manual,
+          defaultModel: iface.defaultModel,
+          models: manual.map((x) => ({ id: x, known: true, note: '手动填写' })),
+          templates: SLOTS.map((slot) => describeTemplate(PLUGIN_ROOT, slot, iface.comfy?.workflows?.[slot])),
+        }
+      }
     }
-    const payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey: resolved.key, url: '' })
-    const { pickImageModelIds } = await import('./shared/模型.js')
-    return { models: pickImageModelIds(payload), source: 'cloud' as const }
+    if (!resolved.key) {
+      return {
+        ok: false as const,
+        kind: 'cloud' as const,
+        error: '没有可用密钥',
+        interfaceId: iface.id,
+        defaultModel: iface.defaultModel,
+        manual,
+        models: manual.map((x) => ({ id: x, known: true, note: '手动填写' })),
+      }
+    }
+    try {
+      const payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey: resolved.key, url: '' })
+      const fetched = sharedDescribeModels(payload)
+      const byId = new Map(fetched.map((m: any) => [m.id, m]))
+      for (const x of manual) if (!byId.has(x)) byId.set(x, { id: x, known: true, note: '手动填写' })
+      return {
+        ok: true as const,
+        kind: 'cloud' as const,
+        interfaceId: iface.id,
+        defaultModel: iface.defaultModel,
+        manual,
+        total: Array.isArray(payload?.data) ? payload.data.length : 0,
+        models: [...byId.values()],
+      }
+    } catch (err: any) {
+      return {
+        ok: false as const,
+        kind: 'cloud' as const,
+        error: String(err?.message || err),
+        interfaceId: iface.id,
+        defaultModel: iface.defaultModel,
+        manual,
+        models: manual.map((x) => ({ id: x, known: true, note: '手动填写' })),
+      }
+    }
   })
 
   orca.panels.handle('comfy.probe', async (input: any) => {
@@ -432,22 +537,33 @@ export default function activate(orca: AnyOrca) {
 
   // ---- 生成（面板「创作」）----
   orca.panels.handle('generate.start', async (input: any, _ctx?: unknown) => {
+    const crypto = await import('node:crypto')
     const job = {
-      id: `job-${Date.now().toString(36)}`,
+      id: crypto.randomBytes(6).toString('hex'),
       status: 'running' as 'running' | 'done' | 'failed',
-      stage: '准备…',
+      phase: '排队',
+      pct: 0,
       startedAt: Date.now(),
+      prompt: typeof input?.prompt === 'string' ? input.prompt.trim() : '',
+      interfaceId: '',
       error: '',
       result: null as any,
     }
-    // 后台跑，进度用事件推；请求立即返回 jobId
+    jobs.set(job.id, job)
+    pruneJobs()
+    // 后台跑，进度用事件推；请求立即返回 jobId（对齐原 service 202 语义）
     void (async () => {
       try {
-        const r = await runGenerate(orca, input, (stage) => {
-          job.stage = stage
-          orca.panels.post('generate.progress', { id: job.id, stage })
-        }, input?.slot === 'i2i' ? 'i2i' : '')
+        const step = (phase: string, pct: number) => {
+          job.phase = phase
+          job.pct = pct
+          orca.panels.post('generate.progress', { id: job.id, phase, pct })
+        }
+        step('准备…', 5)
+        const r = await runGenerate(orca, input, (stage) => step(stage, Math.max(job.pct, 45)), input?.slot === 'i2i' ? 'i2i' : '')
         job.status = 'done'
+        job.pct = 100
+        job.phase = '完成'
         job.result = r
         orca.panels.post('generate.done', { id: job.id, result: r })
       } catch (err: any) {
@@ -457,6 +573,13 @@ export default function activate(orca: AnyOrca) {
       }
     })()
     return { id: job.id }
+  })
+
+  // 任务补拉：面板错过事件时轮询（对齐原 GET /generate/:id）
+  orca.panels.handle('generate.get', async (input: any) => {
+    const job = jobs.get(String(input?.id || ''))
+    if (!job) throw new Error('任务不存在或已过期')
+    return job
   })
 
   orca.panels.handle('assets.exportFile', async (input: any) => {

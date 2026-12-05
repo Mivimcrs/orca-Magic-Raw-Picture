@@ -4,12 +4,24 @@ import * as panel from './panel'
 
 let p: TestPanel | undefined
 
+function settingsStub() {
+  return {
+    interfaces: [], defaultInterface: '', defaultSize: '1024x1536', defaultCount: 1,
+    timeoutMs: 300000, kinds: [], comfyAspects: [], workflowSlots: [],
+    library: {
+      root: 'C:\\assets', source: 'default', custom: '', envRoot: '', defaultRoot: 'C:\\assets',
+      locatorPath: '', updatedAt: 0, locked: false, pendingMove: null,
+    },
+    libraryRoot: 'C:\\assets',
+  }
+}
+
 test('shows the empty state before any asset exists', async () => {
   p = await mount(panel, {
     host: mockHost({
       requests: {
         'assets.list': { assets: [], total: 0, tags: [], root: 'C:\\assets' },
-        'settings.get': { interfaces: [], defaultInterface: '', defaultSize: '1024x1536', defaultCount: 1, libraryRoot: 'C:\\assets' },
+        'settings.get': settingsStub(),
       },
     }),
   })
@@ -34,7 +46,7 @@ test('lists assets when the worker answers', async () => {
           root: 'C:\\assets',
         },
         'assets.thumbnail': { tooLarge: true },
-        'settings.get': { interfaces: [], defaultInterface: '', defaultSize: '1024x1536', defaultCount: 1, libraryRoot: 'C:\\assets' },
+        'settings.get': settingsStub(),
       },
     }),
   })
