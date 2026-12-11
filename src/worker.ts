@@ -4,6 +4,9 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+const execFileAsync = promisify(execFile)
 
 
 import { checkKey, sniffImage, modelsInclude, pickImageModels } from './shared/校验.js'
@@ -15,7 +18,7 @@ import {
 } from './shared/配置.js'
 import { resolveApiKey, saveKey, clearStoredKey, keyMask, hasStoredKey, envKeyFor, readSettings, writeSettings, upsertInterface, removeInterface, setDefaultInterface, resolveInterface, describeInterfaces, pureJson } from './store.js'
 import { generateWithInterface, describeRoute } from './shared/统一生成.js'
-import { failureReport, fetchModels, validateSize, mimeForName, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
+import { failureReport, fetchModels, validateSize, mimeForName, optionalGenerateParams, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
 import { describeModels as sharedDescribeModels } from './shared/模型.js'
 import { comfyStats, comfyModels, COMFY_ASPECTS } from './shared/ComfyUI.js'
 import { describeTemplate, SLOTS, SLOT_LABEL } from './shared/工作流.js'
@@ -26,6 +29,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 // worker.ts is at src/, so the plugin root is one level up
 const PLUGIN_ROOT = path.resolve(HERE, '..')
 const REF_MAX_BYTES = 20 * 1024 * 1024
+// 缩略图缓存：Orca 的 Image 组件只认插件目录内的文件，故把小图落在这里。
+const THUMB_DIR = path.join(PLUGIN_ROOT, '缩略图缓存')
 
 // ---- 资产库根目录：环境变量 > 自定义路径（location.json，与旧扩展共用）> 用户主目录默认 ----
 function libRoot(): string {
@@ -91,7 +96,7 @@ function readReference(root: string, raw: string) {
   if (st.size > REF_MAX_BYTES) throw new Error(`参考图过大（${(st.size / 1048576).toFixed(1)}MB，上限 20MB）：${token}`)
   const bytes = fs.readFileSync(abs)
   const name = path.basename(abs)
-  if (!sniffImage(bytes)) throw new Error(`参考图不是有效 PNG/JPEG：${token}`)
+  if (!sniffImage(bytes)) throw new Error(`参考图不是有效 PNG/JPEG/WebP/GIF：${token}`)
   return { bytes, name, mime: mimeForName(name), localPath: abs }
 }
 
@@ -145,6 +150,8 @@ async function runGenerate(orca: AnyOrca, input: any, post: (stage: string) => v
     ? 1
     : Math.min(MAX_COUNT, Math.max(1, Math.round(Number(input.count) || settings.defaultCount || 1)))
   const transparent = input.transparent === true
+  // 2.6 可选参数：quality/complexity/background/moderation/output_format 等
+  const extra = optionalGenerateParams(input)
 
   const inputImages: string[] = Array.isArray(input.images) ? input.images.filter((s: unknown): s is string => typeof s === 'string' && !!s.trim()) : []
   if (inputImages.length > MAX_REFERENCES) throw new Error(`参考图最多 ${MAX_REFERENCES} 张（收到 ${inputImages.length} 张）`)
@@ -174,6 +181,7 @@ async function runGenerate(orca: AnyOrca, input: any, post: (stage: string) => v
       transparent,
       model,
       slot,
+      extra,
     }, async (status: string) => post(status))
   } catch (err: any) {
     throw new Error(failureReport(slot === 'video' ? '视频' : '生成', String(err?.message || err)))
@@ -189,7 +197,7 @@ async function runGenerate(orca: AnyOrca, input: any, post: (stage: string) => v
       fs.mkdirSync(libPaths.runtime, { recursive: true })
       const dump = path.join(libPaths.runtime, `无效响应-${Date.now()}-${i}.bin`)
       fs.writeFileSync(dump, result.bytes)
-      throw new Error(failureReport('验证', `第 ${i + 1} 张不是有效 PNG/JPEG（原字节已留存 ${dump}）`))
+      throw new Error(failureReport('验证', `第 ${i + 1} 张不是有效 PNG/JPEG/WebP/GIF（原字节已留存 ${dump}）`))
     }
     const record = saveAsset(libRoot(), result.bytes, {
       sessionId: null,
@@ -202,7 +210,8 @@ async function runGenerate(orca: AnyOrca, input: any, post: (stage: string) => v
       width: info.width,
       height: info.height,
       format: info.type,
-      alpha: info.type === 'png',
+      alpha: info.type === 'png' || (info.type === 'webp' && transparent),
+      genParams: iface.kind === 'cloud' ? extra : undefined,
       source: iface.kind === 'local' ? 'comfyui' : 'cloud',
       interfaceId: iface.id,
       interfaceName: iface.name,
@@ -306,13 +315,61 @@ export default function activate(orca: AnyOrca) {
   handle('assets.thumbnail', async (input: any) => {
     const rec = findAsset(libRoot(), String(input?.id || ''))
     if (!rec) throw new Error(`资产不存在：${input?.id}`)
-    const read = readAssetBytes(libRoot(), rec)
-    if (!read.ok) throw new Error(read.error)
-    if (read.bytes.length > 900_000) {
-      // 大图不内联，让面板用 export 通道
-      return { tooLarge: true, bytes: rec.bytes }
+    const abs = insideLibrary(libRoot(), rec.file)
+    if (!abs || !fs.existsSync(abs)) throw new Error('原图文件不存在')
+    // 缩略图文件名按资产 id + 原图修改时间，原图变了会自动重生成。
+    const stat = fs.statSync(abs)
+    const ext = rec.format === 'png' ? 'png' : rec.format === 'webp' ? 'webp' : rec.format === 'gif' ? 'gif' : 'jpg'
+    const thumbName = `${String(rec.id).replace(/[^\w-]/g, '_')}-${stat.mtimeMs}.${ext}`
+    const thumbAbs = path.join(THUMB_DIR, thumbName)
+    try {
+      if (!fs.existsSync(thumbAbs)) {
+        fs.mkdirSync(THUMB_DIR, { recursive: true })
+        const tmp = thumbAbs + '.tmp'
+        // macOS 自带 sips：等比例缩到宽/高最多 320px，不依赖任何第三方库。
+        await execFileAsync('/usr/bin/sips', ['-s', 'format', ext === 'jpg' ? 'jpeg' : ext, '-Z', '320', abs, '--out', tmp], { timeout: 15_000 })
+        fs.renameSync(tmp, thumbAbs)
+      }
+      // Image 组件只认插件目录内的文件：返回插件根目录下的相对路径。
+      const rel = path.relative(PLUGIN_ROOT, thumbAbs).split(path.sep).join('/')
+      const size = fs.statSync(thumbAbs).size
+      return { src: rel, bytes: size, tooLarge: false }
+    } catch (err: any) {
+      return { tooLarge: true, bytes: rec.bytes, error: String(err?.message || err) }
     }
-    return { dataUrl: `data:image/${rec.format === 'png' ? 'png' : 'jpeg'};base64,${read.bytes.toString('base64')}` }
+  })
+
+  handle('assets.reveal', async (input: any) => {
+    const rec = findAsset(libRoot(), String(input?.id || ''))
+    if (!rec) throw new Error(`资产不存在：${input?.id}`)
+    const abs = insideLibrary(libRoot(), rec.file)
+    if (!abs || !fs.existsSync(abs)) throw new Error(`文件不存在：${abs || rec.file}`)
+    if (process.platform !== 'darwin') throw new Error('Finder 定位仅支持 macOS')
+    // open -R 在 Finder 中选中并显示该文件所在位置
+    await execFileAsync('/usr/bin/open', ['-R', abs], { timeout: 10_000 })
+    return { ok: true as const, file: abs }
+  })
+
+  handle('assets.open', async (input: any) => {
+    const rec = findAsset(libRoot(), String(input?.id || ''))
+    if (!rec) throw new Error(`资产不存在：${input?.id}（收到 ${JSON.stringify(input)}）`)
+    const abs = insideLibrary(libRoot(), rec.file)
+    if (!abs || !fs.existsSync(abs)) throw new Error(`原图文件不存在：${abs || rec.file}`)
+    if (process.platform !== 'darwin') throw new Error('打开预览仅支持 macOS')
+    let lastErr = ''
+    // 系统默认应用打开（通常是"预览"），会激活窗口；-a Preview 有时只后台启动不抢焦点。
+    try {
+      await execFileAsync('/usr/bin/open', [abs], { timeout: 10_000 })
+      return { ok: true as const, file: abs }
+    } catch (err: any) {
+      lastErr = String(err?.message || err)
+    }
+    try {
+      await execFileAsync('/usr/bin/open', ['-a', 'Preview', abs], { timeout: 10_000 })
+      return { ok: true as const, file: abs, via: 'Preview', warning: lastErr }
+    } catch (err: any) {
+      throw new Error(`打开失败（默认应用：${lastErr}；Preview：${String(err?.message || err)}）`)
+    }
   })
 
   handle('assets.annotate', async (input: any) => {

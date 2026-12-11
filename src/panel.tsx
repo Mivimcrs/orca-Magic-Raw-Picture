@@ -13,7 +13,10 @@ import {
   Grid,
   Heading,
   IconButton,
+  Image as OrcaImage,
   Input,
+  List,
+  ListItem,
   plugin,
   read,
   Row,
@@ -28,6 +31,7 @@ import {
   type PanelContext,
 } from 'orca'
 import type { AssetSummary, InterfaceSummary, LibraryInfo } from './protocol'
+import { sizeFromTierRatio, SIZE_TIERS, SIZE_RATIOS, QUALITY_VALUES, COMPLEXITY_VALUES, BACKGROUND_VALUES, MODERATION_VALUES, OUTPUT_FORMAT_VALUES } from './shared/生成.js'
 
 // ---- state ----
 
@@ -56,7 +60,17 @@ const draftInterface = atom('draftInterface', '', { persist: 'plugin' })
 const draftModel = atom('draftModel', '', { persist: 'plugin' })
 const draftSize = atom('draftSize', '', { persist: 'plugin' })
 const draftCount = atom('draftCount', '1', { persist: 'plugin' })
-const draftTransparent = atom('draftTransparent', false, { persist: 'plugin' })
+// 尺寸选择器：档位(1K/2K/4K) + 比例 → draftSize。custom 模式直接手填。
+const draftSizeMode = atom('draftSizeMode', 'ratio', { persist: 'plugin' }) // ratio | custom | auto
+const draftTier = atom('draftTier', '2K', { persist: 'plugin' })
+const draftRatio = atom('draftRatio', '16:9', { persist: 'plugin' })
+// GPT Image 2.6 可选参数
+const draftQuality = atom('draftQuality', '', { persist: 'plugin' })
+const draftComplexity = atom('draftComplexity', '', { persist: 'plugin' })
+const draftFormat = atom('draftFormat', '', { persist: 'plugin' })
+const draftBackground = atom('draftBackground', '', { persist: 'plugin' })
+const draftModeration = atom('draftModeration', '', { persist: 'plugin' })
+const showAdvanced = atom('showAdvanced', false, { persist: 'plugin' })
 const generating = atom(false)
 const genStage = atom('')
 const genResult = atom<{ lines: string; ok: boolean } | null>(null)
@@ -118,7 +132,7 @@ async function loadThumb(id: string): Promise<void> {
   if (read(thumbs)[id]) return
   try {
     const r = await plugin.request('assets.thumbnail', { id })
-    if (r.dataUrl) update(thumbs, (m) => ({ ...m, [id]: r.dataUrl as string }))
+    if (r.src) update(thumbs, (m) => ({ ...m, [id]: r.src as string }))
   } catch { /* 缩略图失败不阻断 */ }
 }
 
@@ -207,16 +221,28 @@ async function startGenerate(): Promise<void> {
   set(genStage, '准备…')
   set(genResult, null)
   const images = read(draftImages).split('\n').map((s) => s.trim()).filter(Boolean)
+  const computedSize = sizeFromTierRatio(read(draftTier), read(draftRatio))
+  const size = read(draftSizeMode) === 'auto' ? '' : read(draftSizeMode) === 'ratio' ? computedSize : read(draftSize)
+  if (read(draftSizeMode) === 'ratio' && !size) {
+    set(generating, false)
+    set(genResult, { lines: '尺寸档位/比例无效，请重新选择。', ok: false })
+    return
+  }
+  // Orca 的 plugin.request 要求 input 是纯 JSON：undefined 字段会让整条请求被拒
+  // （"input: Invalid input"），请求根本到不了 worker。只装有值的字段。
+  const payload: Record<string, unknown> = { prompt: read(draftPrompt) }
+  if (images.length) payload.images = images
+  if (size) payload.size = size
+  if (read(draftCount)) payload.count = Number(read(draftCount))
+  if (read(draftModel)) payload.model = read(draftModel)
+  if (read(draftInterface)) payload.interface = read(draftInterface)
+  if (read(draftQuality)) payload.quality = read(draftQuality)
+  if (read(draftComplexity)) payload.complexity = read(draftComplexity)
+  if (read(draftFormat)) payload.output_format = read(draftFormat)
+  if (read(draftBackground)) payload.background = read(draftBackground)
+  if (read(draftModeration)) payload.moderation = read(draftModeration)
   try {
-    await plugin.request('generate.start', {
-      prompt: read(draftPrompt),
-      images: images.length ? images : undefined,
-      size: read(draftSize) || undefined,
-      count: read(draftInterface) ? undefined : undefined, // worker 从设置里取
-      transparent: read(draftTransparent) || undefined,
-      model: read(draftModel) || undefined,
-      interface: read(draftInterface) || undefined,
-    }, { timeoutMs: 10_000 })
+    await plugin.request('generate.start', payload, { timeoutMs: 10_000 })
   } catch (err: any) {
     set(generating, false)
     set(genStage, '')
@@ -277,9 +303,16 @@ function AssetTile({ a }: { a: AssetSummary }) {
   if (a.alpha) marks.push('α')
   return (
     <Stack gap="xs" align="stretch">
-      <Box height={92} background="muted" radius="sm" align="center" justify="center">
-        {src ? <Image src={src} alt={a.prompt || a.id} fit="cover" size="full" /> : <Spinner label="加载缩略图" />}
-      </Box>
+      {/* 图库格子：用 List+ListItem 包住缩略图，让整块图片可点击（Image/Button 本身都不支持包图） */}
+      <List label={a.prompt || a.id}>
+        <ListItem
+          onPress={() => void plugin.request('assets.open', { id: a.id }).catch((err: any) => set(notice, { tone: 'danger', text: `打开失败：${String(err?.message || err)}` }))}
+        >
+          <Box height={92} background="muted" radius="sm" align="center" justify="center">
+            {src ? <Image src={src} alt={a.prompt || a.id} fit="cover" size="full" /> : <Text size="xs" muted>缩略图生成中…</Text>}
+          </Box>
+        </ListItem>
+      </List>
       <Button variant="ghost" onPress={() => set(detailId, a.id)}>
         {a.prompt ? (a.prompt.length > 18 ? `${a.prompt.slice(0, 18)}…` : a.prompt) : a.id}
       </Button>
@@ -288,15 +321,9 @@ function AssetTile({ a }: { a: AssetSummary }) {
   )
 }
 
-function Image({ src, alt, fit, size }: { src: string; alt: string; fit?: 'contain' | 'cover'; size?: string }) {
-  // Orca 的 Image 组件只吃插件文件；data URL 用不了 → 用 worker 落的资产库路径也不行（沙箱外）。
-  // 折中：把 base64 写成 <Box background> 的占位提示，真实图经详情里的「打开」看。
-  return (
-    <Stack gap="xs" align="center">
-      <Text size="xs" muted>{alt ? alt.slice(0, 24) : ''}</Text>
-      <Badge tone="accent">图</Badge>
-    </Stack>
-  )
+function Image({ src, alt, fit, size }: { src: string; alt: string; fit?: 'contain' | 'cover'; size?: 'xs' | 'sm' | 'md' | 'lg' | 'full' }) {
+  // src 是 worker 用 sips 生成、落在插件目录内的缩略图相对路径（Image 组件只认插件文件）。
+  return <OrcaImage src={src} alt={alt} fit={fit ?? 'cover'} size={size} />
 }
 
 function AssetsView() {
@@ -332,7 +359,7 @@ function AssetsView() {
           ))}
         </Row>
       ) : null}
-      <Text muted size="xs">{list.length} / {all.length} · {read(libRoot)}</Text>
+      <Text muted size="xs">{list.length} / {all.length} · {read(libRoot)} · 点缩略图打开原图，点名称进详情</Text>
       <Grid columns={3} gap="sm">
         {list.map((a) => <AssetTile key={a.id} a={a} />)}
       </Grid>
@@ -359,7 +386,8 @@ function DetailView() {
           {a.referenceCount > 0 ? <Text size="xs" muted>参考图 {a.referenceCount} 张</Text> : null}
         </Stack>
       </Card>
-      <Row gap="sm">
+      <Row gap="sm" wrap>
+        <Button icon="folder" onPress={() => void plugin.request('assets.reveal', { id: a.id }).then(() => set(notice, { tone: 'success', text: '已在 Finder 中定位到该图片' })).catch((err: any) => set(notice, { tone: 'danger', text: `定位失败：${String(err?.message || err)}` }))}>在 Finder 中打开</Button>
         <Button icon="zap" onPress={() => void useAsReference(a)}>以此图为参考</Button>
         <Button icon="copy" onPress={() => void reusePrompt(a)}>复用提示词</Button>
         <Button tone="danger" variant="outline" icon="delete" onPress={() => void deleteAsset(a.id)}>删除</Button>
@@ -383,6 +411,80 @@ function TagEditor({ a }: { a: AssetSummary }) {
         }}
       />
     </Row>
+  )
+}
+
+/** 尺寸：自动 / 按比例（档位+宽高比，算出合规 WxH）/ 自定义宽高。 */
+function SizePicker() {
+  const s = read(settingsData)
+  const mode = read(draftSizeMode)
+  const computed = sizeFromTierRatio(read(draftTier), read(draftRatio))
+  const effective = mode === 'auto' ? 'auto（由网关决定）' : mode === 'ratio' ? (computed || '档位/比例无效') : (read(draftSize) || s?.defaultSize || '1024x1536')
+  const modeBtn = (v: string, label: string) => (
+    <Button size="xs" variant={mode === v ? 'solid' : 'ghost'} onPress={() => set(draftSizeMode, v)}>{label}</Button>
+  )
+  return (
+    <Stack gap="xs">
+      <Text size="sm" weight="medium">尺寸</Text>
+      <Row gap="xs" wrap>
+        {modeBtn('auto', '自动')}
+        {modeBtn('ratio', '按比例')}
+        {modeBtn('custom', '自定义宽高')}
+      </Row>
+      {mode === 'ratio' ? (
+        <Stack gap="xs">
+          <Row gap="xs" wrap>
+            {SIZE_TIERS.map((t) => (
+              <Button key={t.value} size="xs" variant={read(draftTier) === t.value ? 'solid' : 'ghost'} onPress={() => set(draftTier, t.value)}>{t.label}</Button>
+            ))}
+          </Row>
+          <Row gap="xs" wrap>
+            {SIZE_RATIOS.map((a) => (
+              <Button key={a.value} size="xs" variant={read(draftRatio) === a.value ? 'solid' : 'ghost'} onPress={() => set(draftRatio, a.value)}>{a.label}</Button>
+            ))}
+          </Row>
+        </Stack>
+      ) : null}
+      {mode === 'custom' ? (
+        <Input label="自定义宽高" labelHidden value={read(draftSize)} onChange={(v) => set(draftSize, v)} placeholder="如 2560x1440（两边 16 的倍数）" />
+      ) : null}
+      <Text size="xs" muted>将使用：{effective}</Text>
+    </Stack>
+  )
+}
+
+/** GPT Image 2.6 可选参数：质量 / 复杂度 / 格式 / 背景 / 审核。留空=不发送，老网关行为不变。 */
+function AdvancedParams() {
+  const open = read(showAdvanced)
+  const opt = (values: string[]) => [
+    { value: '', label: '默认（不发送）' },
+    ...values.map((v) => ({ value: v, label: v })),
+  ]
+  const sel = (label: string, value: string, values: string[], onPick: (v: string) => void) => (
+    <Field label={label}>
+      <Select label={label} labelHidden value={value} options={opt(values)} onChange={onPick} />
+    </Field>
+  )
+  return (
+    <Stack gap="xs">
+      <Button size="xs" variant="ghost" icon="settings" onPress={() => set(showAdvanced, !open)}>
+        {open ? '收起高级参数' : `更多：质量 ${read(draftQuality) || '默认'} · 复杂度 ${read(draftComplexity) || '默认'} · 格式 ${read(draftFormat) || '默认'} · 审核 ${read(draftModeration) || '默认'}`}
+      </Button>
+      {open ? (
+        <Stack gap="sm">
+          <Row gap="sm" wrap>
+            {sel('质量 quality', read(draftQuality), QUALITY_VALUES, (v) => set(draftQuality, v))}
+            {sel('复杂度 complexity', read(draftComplexity), COMPLEXITY_VALUES, (v) => set(draftComplexity, v))}
+            {sel('格式 output_format', read(draftFormat), OUTPUT_FORMAT_VALUES, (v) => set(draftFormat, v))}
+          </Row>
+          <Row gap="sm" wrap>
+            {sel('背景 background', read(draftBackground), BACKGROUND_VALUES, (v) => set(draftBackground, v))}
+            {sel('审核 moderation', read(draftModeration), MODERATION_VALUES, (v) => set(draftModeration, v))}
+          </Row>
+          <Text size="xs" muted>「默认（不发送）」不会写入请求体，兼容老网关。透明开关仍可用，但与 background 同时设置时以这里的显式选择为准。</Text>
+        </Stack>
+      ) : null}
+    </Stack>
   )
 }
 
@@ -462,10 +564,8 @@ function CreateView() {
           <Field label="模型">{modelSelect}</Field>
         ) : null}
       </Row>
+      <SizePicker />
       <Row gap="sm">
-        <Field label="画幅" hint="如 1024x1536；留空用默认">
-          <Input label="画幅" labelHidden value={read(draftSize)} onChange={(v) => set(draftSize, v)} placeholder={s?.defaultSize || '1024x1536'} />
-        </Field>
         {!isLocal ? (
           <Field label="张数">
             <Select
@@ -478,13 +578,7 @@ function CreateView() {
           </Field>
         ) : null}
       </Row>
-      {!isLocal ? (
-        <Switch
-          label="透明背景"
-          checked={read(draftTransparent)}
-          onChange={(v) => set(draftTransparent, v)}
-        />
-      ) : null}
+      {!isLocal ? <AdvancedParams /> : null}
       {read(generating) ? (
         <Row gap="sm" align="center">
           <Spinner label="生成中" />
@@ -597,7 +691,9 @@ function ModelPicker(props: {
     // 编辑器里：接口/密钥可能还没保存 → 先保存再拉取
     if (!props.interfaceId) {
       try {
-        const saved = await plugin.request('settings.saveInterface', { iface: read(editForm) as any, apiKey: read(editKey).trim() || undefined })
+        const savePayload: Record<string, unknown> = { iface: read(editForm) as any }
+        if (read(editKey).trim()) savePayload.apiKey = read(editKey).trim()
+        const saved = await plugin.request('settings.saveInterface', savePayload)
         // 取回真实 id（normalizeInterface 生成的）
         const list = saved.settings?.interfaces as any[]
         const id = list?.length ? list[list.length - 1].id : ''
@@ -679,17 +775,16 @@ function InterfaceEditor() {
   }
   const save = async () => {
     try {
-      await plugin.request('settings.saveInterface', {
-        iface: {
-          id: form.id || undefined,
-          name: form.name,
-          kind,
-          baseUrl: form.baseUrl,
-          defaultModel: form.defaultModel,
-          ...(kind === 'local' ? { comfy } : {}),
-        },
-      })
-      if (read(editKey).trim()) {
+      const iface: Record<string, unknown> = {
+        name: form.name,
+        kind,
+        baseUrl: form.baseUrl,
+        defaultModel: form.defaultModel,
+        ...(kind === 'local' ? { comfy } : {}),
+      }
+      if (form.id) iface.id = form.id
+      await plugin.request('settings.saveInterface', { iface })
+      if (read(editKey).trim() && form.id) {
         await plugin.request('key.save', { interfaceId: form.id, key: read(editKey).trim() })
       }
       set(editingId, null)
@@ -824,6 +919,7 @@ export default function Panel() {
   const n = read(notice)
   return (
     <Stack gap="md">
+      {n && id !== null && v === 'assets' ? <Callout tone={n.tone} title="提示"><Text size="xs">{n.text}</Text></Callout> : null}
       {id !== null && v === 'assets' ? <DetailView /> : (
         <Stack gap="md">
           <Header />

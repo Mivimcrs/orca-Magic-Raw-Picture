@@ -67,7 +67,7 @@ export async function generateWithInterface(opts, onProgress) {
 }
 
 async function generateCloud(opts, onProgress) {
-  const { iface, apiKey, prompt, size, count, images, transparent } = opts
+  const { iface, apiKey, prompt, size, count, images, transparent, extra = {} } = opts
   const model = typeof opts.model === 'string' && opts.model.trim()
     ? opts.model.trim()
     : (iface.defaultModel || '')
@@ -82,6 +82,7 @@ async function generateCloud(opts, onProgress) {
     images,
     transparent,
     timeoutMs: iface.timeoutMs || opts.timeoutMs,
+    extra,
   }
   // OpenDesign 官方 Media API 与 OpenAI 风格 /v1/images/edits 协议不兼容，
   // 只有它 + 参考图时改道；t2i 与其他网关继续走原 requestImages。

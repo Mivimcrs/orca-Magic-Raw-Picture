@@ -46,6 +46,31 @@ export function sniffImage(bytes) {
     }
     return null
   }
+  // WebP：RIFF....WEBP，三种 chunk 各有自己的尺寸编码
+  if (bytes.length >= 20 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    const fourcc = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15])
+    let width = 0, height = 0
+    if (fourcc === 'VP8 ' && bytes.length >= 30) {
+      width = (bytes[26] | (bytes[27] << 8)) & 0x3fff
+      height = (bytes[28] | (bytes[29] << 8)) & 0x3fff
+    } else if (fourcc === 'VP8L' && bytes.length >= 25) {
+      const bits = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0
+      width = (bits & 0x3fff) + 1
+      height = ((bits >>> 14) & 0x3fff) + 1
+    } else if (fourcc === 'VP8X' && bytes.length >= 30) {
+      width = 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16)
+      height = 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16)
+    }
+    return width > 0 && height > 0 ? { type: 'webp', width, height } : null
+  }
+  // GIF87a / GIF89a：宽高为小端 16 位
+  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 &&
+      bytes[3] === 0x38 && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
+    const width = bytes[6] | (bytes[7] << 8)
+    const height = bytes[8] | (bytes[9] << 8)
+    return width > 0 && height > 0 ? { type: 'gif', width, height } : null
+  }
   return null
 }
 
