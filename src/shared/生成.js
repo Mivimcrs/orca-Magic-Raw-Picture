@@ -16,7 +16,82 @@ export const SIZE_PRESETS = [
   { label: '4:3', size: '1536x1152' },
   { label: '16:9', size: '1536x864' },
   { label: '9:16', size: '864x1536' },
+  { label: '21:9', size: '1792x768' },
 ]
+
+// GPT Image 2.6 系列：基准分辨率（长边）与宽高比 → 具体像素。
+// 约束（各家网关口径一致）：两边 16 的倍数、长边 ≤ 3840、比例 ≤ 3:1、
+// 总像素 655360~8294400。sizeFromTierRatio 直接算出合规尺寸。
+export const SIZE_TIERS = [
+  { value: '1K', label: '1K', longEdge: 1280 },
+  { value: '2K', label: '2K', longEdge: 2560 },
+  { value: '4K', label: '4K', longEdge: 3840 },
+]
+export const SIZE_RATIOS = [
+  { value: '1:1', label: '1:1', r: 1 },
+  { value: '3:2', label: '3:2', r: 3 / 2 },
+  { value: '2:3', label: '2:3', r: 2 / 3 },
+  { value: '16:9', label: '16:9', r: 16 / 9 },
+  { value: '9:16', label: '9:16', r: 9 / 16 },
+  { value: '4:3', label: '4:3', r: 4 / 3 },
+  { value: '3:4', label: '3:4', r: 3 / 4 },
+  { value: '21:9', label: '21:9', r: 21 / 9 },
+]
+const PX_MIN = 655360
+const PX_MAX = 8294400
+const snap16 = (n) => Math.max(16, Math.round(Number(n) / 16) * 16)
+
+/** 基准档位 + 比例 → 合规的 WxH；不合法输入返回空串。 */
+export function sizeFromTierRatio(tier, ratio) {
+  const t = SIZE_TIERS.find((x) => x.value === String(tier || '').toUpperCase())
+  const a = SIZE_RATIOS.find((x) => x.value === String(ratio || '').trim())
+  if (!t || !a) return ''
+  const baseW = snap16(t.longEdge)
+  const baseH = snap16(baseW / a.r)
+  const pixels0 = baseW * baseH
+  // snap 到 16 的倍数后可能轻微越过像素上下限；循环收敛到合规区间（最多 4 轮）。
+  let factor = pixels0 > PX_MAX ? Math.sqrt(PX_MAX / pixels0)
+    : pixels0 < PX_MIN ? Math.sqrt(PX_MIN / pixels0) : 1
+  let w = baseW, h = baseH
+  for (let i = 0; i < 4; i++) {
+    w = snap16(baseW * factor)
+    h = snap16(baseH * factor)
+    const p = w * h
+    if (p <= PX_MAX && p >= PX_MIN) break
+    factor *= p > PX_MAX ? Math.sqrt(PX_MAX / p) : Math.sqrt(PX_MIN / p)
+  }
+  if (w < 256 || h < 256 || w > 4096 || h > 4096) return ''
+  if (w * h > PX_MAX || w * h < PX_MIN) return ''
+  return `${w}x${h}`
+}
+
+// 2.6 系列的可选生成参数白名单。空值一律不进请求体，老网关行为不变。
+export const QUALITY_VALUES = ['auto', 'low', 'medium', 'high', 'xhigh', 'max']
+export const COMPLEXITY_VALUES = ['low', 'medium', 'high']
+export const BACKGROUND_VALUES = ['auto', 'opaque', 'transparent']
+export const MODERATION_VALUES = ['auto', 'low']
+export const OUTPUT_FORMAT_VALUES = ['png', 'jpeg', 'webp', 'gif'] // svg 是矢量文本，资产库暂不入库
+export const RESPONSE_FORMAT_VALUES = ['url', 'b64_json']
+
+function pickValue(raw, allowed) {
+  const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return allowed.includes(v) ? v : ''
+}
+
+/** 从任意输入里挑出合法的 2.6 可选参数；没有的就留空（不发送）。 */
+export function optionalGenerateParams(input = {}) {
+  const out = {
+    quality: pickValue(input.quality, QUALITY_VALUES),
+    complexity: pickValue(input.complexity, COMPLEXITY_VALUES),
+    background: pickValue(input.background, BACKGROUND_VALUES),
+    moderation: pickValue(input.moderation, MODERATION_VALUES),
+    output_format: pickValue(input.output_format || input.format, OUTPUT_FORMAT_VALUES),
+    response_format: pickValue(input.response_format, RESPONSE_FORMAT_VALUES),
+  }
+  const comp = Number(input.output_compression)
+  out.output_compression = Number.isFinite(comp) && comp >= 0 && comp <= 100 ? Math.round(comp) : ''
+  return out
+}
 
 export const MAX_REFERENCES = 4
 export const MAX_COUNT = 4
@@ -82,13 +157,14 @@ export function mapHttpError(status, endpoint = '/images/generations', bodyText 
  * @param {number} opts.count
  * @param {Array<{bytes: Buffer|Uint8Array, mime?: string, name?: string}>} [opts.images]
  * @param {boolean} [opts.transparent]
+ * @param {object} [opts.extra] 2.6 可选参数：quality/complexity/background/moderation/output_format 等
  * @param {number} [opts.timeoutMs]
  * @param {(text: string) => void | Promise<void>} [onProgress]
  * @returns {Promise<{endpoint: string, requestedSize: string, results: Array<{bytes: Buffer, mode: string}>, usage: object|null, warnings: string[]}>}
  */
 export async function requestImages(opts, onProgress) {
   const {
-    baseUrl, apiKey, model, prompt, size, count = 1, images = [], transparent = false,
+    baseUrl, apiKey, model, prompt, size, count = 1, images = [], transparent = false, extra = {},
   } = opts
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : GEN_TIMEOUT_MS
   const base = String(baseUrl || '').replace(/\/+$/, '')
@@ -112,6 +188,14 @@ export async function requestImages(opts, onProgress) {
 
   trans(images.length ? `提交参考图生图（${images.length} 张参考图）…` : '提交文生图请求…')
 
+  // 2.6 可选字段：只有非空才写入。显式设置优先于「透明背景」开关的推断值。
+  const activeExtra = Object.fromEntries(Object.entries(extra || {}).filter(([, v]) => v !== '' && v !== undefined && v !== null))
+  const setExtra = (target, isForm) => {
+    for (const [k, v] of Object.entries(activeExtra)) {
+      if (isForm) target.set(k, String(v)); else target[k] = v
+    }
+  }
+
   let res
   try {
     if (endpoint === '/images/edits') {
@@ -120,6 +204,7 @@ export async function requestImages(opts, onProgress) {
       fd.set('prompt', text)
       fd.set('size', requestedSize)
       fd.set('n', String(n))
+      setExtra(fd, true)
       for (const [i, img] of images.entries()) {
         const bytes = Buffer.isBuffer(img.bytes) ? img.bytes : Buffer.from(img.bytes)
         fd.append('image', new Blob([bytes], { type: img.mime || mimeForName(img.name) }), img.name || `ref-${i + 1}.png`)
@@ -136,6 +221,7 @@ export async function requestImages(opts, onProgress) {
         body.background = 'transparent'
         body.output_format = 'png'
       }
+      setExtra(body, false)
       res = await fetch(`${base}${endpoint}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },

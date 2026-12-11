@@ -9,6 +9,7 @@ import {
   requestImages, requestOpenMediaI2I, isOpenMediaI2I, openMediaModelsUrl,
   validateSize, endpointFor, MAX_REFERENCES, MAX_COUNT,
 } from './生成.js'
+import { requestGeminiImage } from './gemini生成.js'
 import { loadTemplate } from './工作流.js'
 import {
   comfyUploadImage, runComfyWorkflow, aspectForSize, randomSeed,
@@ -63,11 +64,47 @@ export async function generateWithInterface(opts, onProgress) {
   if (iface.kind === 'local') {
     return generateLocal({ ...opts, iface, prompt: text, size, count, images }, onProgress)
   }
+  if (iface.kind === 'gemini') {
+    return generateGemini({ ...opts, iface, apiKey, prompt: text, size, count, images }, onProgress)
+  }
   return generateCloud({ ...opts, iface, apiKey, prompt: text, size, count, images, transparent }, onProgress)
 }
 
+/** Gemini 原生 v1beta：NB3 的 8K / 拆层 / SVG / 遮罩 / 透明底走这条。 */
+async function generateGemini(opts, onProgress) {
+  const { iface, apiKey, prompt, images = [] } = opts
+  const model = typeof opts.model === 'string' && opts.model.trim()
+    ? opts.model.trim()
+    : (iface.defaultModel || '')
+  if (!model) throw new Error(`接口「${iface.name || iface.id}」没有设置默认模型：请填 gemini-nano-banana-3`)
+  const out = await requestGeminiImage({
+    baseUrl: iface.baseUrl,
+    apiKey,
+    model,
+    prompt,
+    images,
+    task: opts.task || '',
+    imageSize: opts.imageSize || '',
+    aspectRatio: opts.aspectRatio || '',
+    background: opts.background || '',
+    thinkingLevel: opts.thinkingLevel || '',
+    timeoutMs: iface.timeoutMs || opts.timeoutMs || 300_000,
+  }, onProgress)
+  return emptyResult({
+    endpoint: `gemini:${out.endpoint.split('/').pop()}`,
+    requestedSize: out.imageSize || opts.size || '',
+    model: out.model,
+    prompt,
+    results: out.results,
+    warnings: out.warnings,
+    usage: out.usage,
+    texts: out.texts,
+    task: out.task,
+  })
+}
+
 async function generateCloud(opts, onProgress) {
-  const { iface, apiKey, prompt, size, count, images, transparent } = opts
+  const { iface, apiKey, prompt, size, count, images, transparent, extra = {} } = opts
   const model = typeof opts.model === 'string' && opts.model.trim()
     ? opts.model.trim()
     : (iface.defaultModel || '')
@@ -82,6 +119,7 @@ async function generateCloud(opts, onProgress) {
     images,
     transparent,
     timeoutMs: iface.timeoutMs || opts.timeoutMs,
+    extra,
   }
   // OpenDesign 官方 Media API 与 OpenAI 风格 /v1/images/edits 协议不兼容，
   // 只有它 + 参考图时改道；t2i 与其他网关继续走原 requestImages。
